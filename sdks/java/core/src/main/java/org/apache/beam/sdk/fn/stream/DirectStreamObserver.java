@@ -88,7 +88,7 @@ public final class DirectStreamObserver<T> implements StreamObserver<T> {
       }
 
       try {
-        phase = phaser.awaitAdvanceInterruptibly(phase, waitSeconds, TimeUnit.SECONDS);
+        phaser.awaitAdvanceInterruptibly(phase, waitSeconds, TimeUnit.SECONDS);
       } catch (TimeoutException e) {
         totalSecondsWaited += waitSeconds;
         // Double the backoff for re-evaluating the isReady bit up to a maximum of once per
