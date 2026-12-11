@@ -20,6 +20,7 @@ package org.apache.beam.fn.harness.stream;
 import static com.google.common.base.Preconditions.checkArgument;
 
 import com.google.auto.value.AutoValue;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import java.util.List;
 import org.apache.beam.sdk.fn.channel.ManagedChannelFactory;
@@ -35,11 +36,10 @@ import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.ClientInterceptor;
  */
 @AutoValue
 public abstract class HarnessStreamFactories {
-  /** Maximum queued outbound bytes allowed for a single stream (1 GiB). */
-  static final int MAX_ON_READY_THRESHOLD_BYTES = OutboundMemoryPool.MAX_PER_STREAM_QUEUED_BYTES;
-
   /** Default solely-reserved outbound buffer per stream (1 MiB). */
-  static final int PER_STREAM_RESERVED_BYTES = OutboundMemoryPool.DEFAULT_PER_STREAM_RESERVED_BYTES;
+  @VisibleForTesting
+  static final long PER_STREAM_RESERVED_BYTES =
+      OutboundMemoryPool.DEFAULT_PER_STREAM_RESERVED_BYTES;
 
   /**
    * A paired {@link ManagedChannelFactory} and {@link OutboundObserverFactory} for a single stream

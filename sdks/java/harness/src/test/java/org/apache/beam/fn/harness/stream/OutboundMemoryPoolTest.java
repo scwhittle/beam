@@ -57,8 +57,8 @@ public class OutboundMemoryPoolTest {
     assertEquals(MIB, pool.getPerStreamReservedBytes());
 
     AtomicInteger wakeups = new AtomicInteger();
-    StreamHandle s1 = new StreamHandle(wakeups::incrementAndGet);
-    pool.register(s1);
+    StreamHandle s1 = pool.newStreamHandle(wakeups::incrementAndGet);
+    s1.register();
 
     assertEquals(1, pool.getActiveStreamCount());
     assertEquals(99L * MIB, pool.getCommonPoolCapacity());
@@ -66,28 +66,28 @@ public class OutboundMemoryPoolTest {
     assertEquals(50L * MIB, pool.getSlopCapacity());
 
     // Single stream can borrow the full 99 MiB (49 MiB soft-reserve + 50 MiB slop).
-    long borrowed = drainAcquireAll(pool, s1);
+    long borrowed = drainAcquireAll(s1);
     assertEquals(99L * MIB, borrowed);
     assertEquals(99L * MIB, pool.getTotalBorrowed());
     assertEquals(50L * MIB, pool.getSlopUsed());
-    assertEquals(0L, pool.tryAcquireChunk(s1));
+    assertEquals(0L, s1.tryAcquireChunk());
 
     // Partial release of 10 MiB reduces slopUsed from 50 MiB to 40 MiB and wakes s1.
-    pool.releaseBytes(s1, 10L * MIB);
+    s1.releaseBytes(10L * MIB);
     assertEquals(89L * MIB, pool.getTotalBorrowed());
     assertEquals(40L * MIB, pool.getSlopUsed());
     assertEquals(1, wakeups.get());
 
     // Release 60 MiB crossing below softReservePerStream (49 MiB) zeroes slopUsed cleanly.
-    pool.releaseBytes(s1, 60L * MIB);
+    s1.releaseBytes(60L * MIB);
     assertEquals(29L * MIB, pool.getTotalBorrowed());
     assertEquals(0L, pool.getSlopUsed());
 
     // Remaining release returns to 0.
-    pool.releaseBytes(s1, 29L * MIB);
+    s1.releaseBytes(29L * MIB);
     assertEquals(0L, pool.getTotalBorrowed());
     assertEquals(0L, pool.getSlopUsed());
-    assertEquals(0L, s1.getBorrowedBytes(pool));
+    assertEquals(0L, s1.getBorrowedBytes());
   }
 
   @Test
@@ -95,10 +95,10 @@ public class OutboundMemoryPoolTest {
     OutboundMemoryPool pool = new OutboundMemoryPool(100L * MIB);
     AtomicInteger wakeups1 = new AtomicInteger();
     AtomicInteger wakeups2 = new AtomicInteger();
-    StreamHandle s1 = new StreamHandle(wakeups1::incrementAndGet);
-    StreamHandle s2 = new StreamHandle(wakeups2::incrementAndGet);
-    pool.register(s1);
-    pool.register(s2);
+    StreamHandle s1 = pool.newStreamHandle(wakeups1::incrementAndGet);
+    StreamHandle s2 = pool.newStreamHandle(wakeups2::incrementAndGet);
+    s1.register();
+    s2.register();
 
     // N=2: 2 MiB reserved, 98 MiB common pool -> 24 MiB soft-reserve each (25 MiB total), 50 MiB
     // slop.
@@ -107,30 +107,30 @@ public class OutboundMemoryPoolTest {
     assertEquals(50L * MIB, pool.getSlopCapacity());
 
     // Stream 1 takes its 24 MiB soft-reserve + all 50 MiB slop = 74 MiB, then blocks.
-    assertEquals(74L * MIB, drainAcquireAll(pool, s1));
-    assertEquals(0L, pool.tryAcquireChunk(s1));
+    assertEquals(74L * MIB, drainAcquireAll(s1));
+    assertEquals(0L, s1.tryAcquireChunk());
     assertEquals(50L * MIB, pool.getSlopUsed());
 
     // Stream 2 still gets its full 24 MiB soft-reserve even though Stream 1 took all slop.
-    assertEquals(24L * MIB, drainAcquireAll(pool, s2));
+    assertEquals(24L * MIB, drainAcquireAll(s2));
     assertEquals(98L * MIB, pool.getTotalBorrowed());
     // Stream 2 now blocks waiting for slop.
-    assertEquals(0L, pool.tryAcquireChunk(s2));
+    assertEquals(0L, s2.tryAcquireChunk());
 
     // When Stream 1 incrementally releases 10 MiB (out of its 50 MiB slop), Stream 2 is woken
     // immediately and can claim that 10 MiB without waiting for Stream 1 to drain completely!
-    pool.releaseBytes(s1, 10L * MIB);
+    s1.releaseBytes(10L * MIB);
     assertEquals(1, wakeups2.get());
     assertEquals(88L * MIB, pool.getTotalBorrowed());
     assertEquals(40L * MIB, pool.getSlopUsed());
-    assertEquals(10L * MIB, drainAcquireAll(pool, s2));
+    assertEquals(10L * MIB, drainAcquireAll(s2));
 
     // Releasing the rest of Stream 1 frees the remaining 40 MiB slop for Stream 2.
-    pool.releaseBytes(s1, 64L * MIB);
+    s1.releaseBytes(64L * MIB);
     assertEquals(34L * MIB, pool.getTotalBorrowed());
     assertEquals(10L * MIB, pool.getSlopUsed());
-    assertEquals(40L * MIB, drainAcquireAll(pool, s2));
-    assertEquals(74L * MIB, s2.getBorrowedBytes(pool));
+    assertEquals(40L * MIB, drainAcquireAll(s2));
+    assertEquals(74L * MIB, s2.getBorrowedBytes());
   }
 
   @Test
@@ -138,8 +138,8 @@ public class OutboundMemoryPoolTest {
     OutboundMemoryPool pool = new OutboundMemoryPool(100L * MIB);
     List<StreamHandle> handles = new ArrayList<>();
     for (int i = 0; i < 150; i++) {
-      StreamHandle handle = new StreamHandle(() -> {});
-      pool.register(handle);
+      StreamHandle handle = pool.newStreamHandle(() -> {});
+      handle.register();
       handles.add(handle);
     }
 
@@ -148,64 +148,66 @@ public class OutboundMemoryPoolTest {
     assertEquals(0L, pool.getCommonPoolCapacity());
     assertEquals(0L, pool.getSoftReservePerStream());
     assertEquals(0L, pool.getSlopCapacity());
-    assertEquals(0L, pool.tryAcquireChunk(handles.get(0)));
+    assertEquals(0L, handles.get(0).tryAcquireChunk());
 
     // Unregistering 101 streams (back down to N=50) restores 50 MiB slop and wakes waiters.
     AtomicInteger woken = new AtomicInteger();
-    StreamHandle waiter = new StreamHandle(woken::incrementAndGet);
-    pool.register(waiter);
-    assertEquals(0L, pool.tryAcquireChunk(waiter));
+    StreamHandle waiter = pool.newStreamHandle(woken::incrementAndGet);
+    waiter.register();
+    assertEquals(0L, waiter.tryAcquireChunk());
 
     for (int i = 0; i < 101; i++) {
-      pool.unregister(handles.get(i));
+      handles.get(i).unregister();
     }
     assertEquals(50, pool.getActiveStreamCount());
     assertEquals(50L * MIB, pool.getCommonPoolCapacity());
     assertEquals(0L, pool.getSoftReservePerStream());
     assertEquals(50L * MIB, pool.getSlopCapacity());
     assertTrue(woken.get() >= 1);
-    assertEquals(50L * MIB, drainAcquireAll(pool, waiter));
+    assertEquals(50L * MIB, drainAcquireAll(waiter));
   }
 
   @Test
   public void testDynamicStreamJoinAndUnregisterReleasesMemoryAndWakesWaiter() {
     OutboundMemoryPool pool = new OutboundMemoryPool(100L * MIB);
-    StreamHandle s1 = new StreamHandle(() -> {});
-    pool.register(s1);
-    assertEquals(99L * MIB, drainAcquireAll(pool, s1));
+    StreamHandle s1 = pool.newStreamHandle(() -> {});
+    s1.register();
+    assertEquals(99L * MIB, drainAcquireAll(s1));
 
     // Second stream joins while Stream 1 already holds 99 MiB (> new 98 MiB common pool).
     AtomicInteger wakeups2 = new AtomicInteger();
-    StreamHandle s2 = new StreamHandle(wakeups2::incrementAndGet);
-    pool.register(s2);
+    StreamHandle s2 = pool.newStreamHandle(wakeups2::incrementAndGet);
+    s2.register();
     assertEquals(98L * MIB, pool.getCommonPoolCapacity());
-    assertEquals(0L, pool.tryAcquireChunk(s2));
+    assertEquals(0L, s2.tryAcquireChunk());
 
     // Stream 1 closes/cancels -> releases 99 MiB, N drops back to 1, wakes Stream 2.
-    pool.unregister(s1);
+    s1.unregister();
     assertEquals(1, pool.getActiveStreamCount());
     assertEquals(0L, pool.getTotalBorrowed());
     assertEquals(1, wakeups2.get());
-    assertEquals(99L * MIB, drainAcquireAll(pool, s2));
+    assertEquals(99L * MIB, drainAcquireAll(s2));
   }
 
   @Test
-  public void testSingleStreamCappedAtOneGiBEvenWhenTotalExceedsOneGiB() {
-    long twoGiB = 2L * OutboundMemoryPool.MAX_PER_STREAM_QUEUED_BYTES;
-    OutboundMemoryPool pool = new OutboundMemoryPool(twoGiB);
-    StreamHandle s1 = new StreamHandle(() -> {});
-    pool.register(s1);
+  public void testPoolExceedingMaxIntUsesLongAccounting() {
+    long threeGiB = 3L * 1024 * MIB;
+    OutboundMemoryPool pool = new OutboundMemoryPool(threeGiB);
+    StreamHandle s1 = pool.newStreamHandle(() -> {});
+    s1.register();
 
-    long maxBorrowed = OutboundMemoryPool.MAX_PER_STREAM_QUEUED_BYTES - (long) MIB;
-    assertEquals(maxBorrowed, drainAcquireAll(pool, s1));
-    assertEquals(0L, pool.tryAcquireChunk(s1));
+    // A single stream can borrow the entire common pool (3 GiB - 1 MiB) using long accounting.
+    long expectedCommonPool = threeGiB - MIB;
+    assertEquals(expectedCommonPool, drainAcquireAll(s1));
+    assertEquals(0L, s1.tryAcquireChunk());
 
-    // A second stream can also use up to its 1 GiB cap (2 GiB total - 2 MiB reserved = 2046 MiB;
-    // s1 holds 1023 MiB, leaving 1023 MiB = maxBorrowed for s2).
-    StreamHandle s2 = new StreamHandle(() -> {});
-    pool.register(s2);
-    assertEquals(maxBorrowed, drainAcquireAll(pool, s2));
-    assertEquals(0L, pool.tryAcquireChunk(s2));
+    // Releasing s1 and registering a second stream splits soft-reserves + slop across 3 GiB.
+    s1.releaseBytes(expectedCommonPool);
+    StreamHandle s2 = pool.newStreamHandle(() -> {});
+    s2.register();
+    assertEquals(threeGiB - 2L * MIB, pool.getCommonPoolCapacity());
+    assertEquals(threeGiB / 4L - MIB, pool.getSoftReservePerStream());
+    assertEquals(threeGiB / 2L, pool.getSlopCapacity());
   }
 
   @Test
@@ -601,10 +603,10 @@ public class OutboundMemoryPoolTest {
     };
   }
 
-  private static long drainAcquireAll(OutboundMemoryPool pool, StreamHandle handle) {
+  private static long drainAcquireAll(StreamHandle handle) {
     long total = 0L;
     while (true) {
-      long granted = pool.tryAcquireChunk(handle);
+      long granted = handle.tryAcquireChunk();
       assertTrue(granted >= 0L);
       if (granted == 0L) {
         return total;

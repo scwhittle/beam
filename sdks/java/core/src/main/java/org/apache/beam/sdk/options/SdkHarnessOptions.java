@@ -562,13 +562,13 @@ public interface SdkHarnessOptions extends PipelineOptions, MemoryMonitorOptions
   /**
    * The total outbound buffer size in bytes for SDK harness data streams. When positive, outbound
    * writes check stream readiness on every message and share a memory pool of this size across all
-   * data streams (including named data streams), with 1 MiB reserved per stream (capped at 1 GiB
-   * per stream). When set to 0, falls back to the legacy periodic message-count readiness check.
+   * data streams (including named data streams), with 1 MiB reserved per stream. When set to 0,
+   * falls back to the legacy periodic message-count readiness check.
    */
   @Description(
       "The total outbound buffer size in bytes shared across SDK harness data streams (including "
-          + "named data streams). Defaults to 100 MiB (with 1 MiB reserved per stream and a 1 GiB "
-          + "per-stream cap). Set to 0 to use the legacy periodic message-count readiness check.")
+          + "named data streams). Defaults to 100 MiB (with 1 MiB reserved per stream). Set to 0 "
+          + "to use the legacy periodic message-count readiness check.")
   @Default.Long(100L * 1024 * 1024)
   @NonNegative
   long getDataOutboundBufferSizeBytes();
@@ -578,13 +578,13 @@ public interface SdkHarnessOptions extends PipelineOptions, MemoryMonitorOptions
   /**
    * The total outbound buffer size in bytes shared across SDK harness state streams. When positive,
    * outbound writes check stream readiness on every message and share a memory pool of this size
-   * across state streams, with 1 MiB reserved per stream (capped at 1 GiB per stream). When set to
-   * 0, falls back to the legacy periodic message-count readiness check.
+   * across state streams, with 1 MiB reserved per stream. When set to 0, falls back to the legacy
+   * periodic message-count readiness check.
    */
   @Description(
       "The total outbound buffer size in bytes shared across SDK harness state streams. Defaults "
-          + "to 100 MiB (with 1 MiB reserved per stream and a 1 GiB per-stream cap). Set to 0 to "
-          + "use the legacy periodic message-count readiness check.")
+          + "to 100 MiB (with 1 MiB reserved per stream). Set to 0 to use the legacy periodic "
+          + "message-count readiness check.")
   @Default.Long(100L * 1024 * 1024)
   @NonNegative
   long getStateOutboundBufferSizeBytes();
@@ -594,13 +594,13 @@ public interface SdkHarnessOptions extends PipelineOptions, MemoryMonitorOptions
   /**
    * The total outbound buffer size in bytes for the SDK harness control stream. When positive,
    * outbound writes check stream readiness on every message and bound buffered bytes using a pool
-   * of this size, with 1 MiB reserved per stream (capped at 1 GiB per stream). When set to 0, falls
-   * back to the legacy periodic message-count readiness check.
+   * of this size, with 1 MiB reserved per stream. When set to 0, falls back to the legacy periodic
+   * message-count readiness check.
    */
   @Description(
       "The total outbound buffer size in bytes for the SDK harness control stream. Defaults to "
-          + "20 MiB (with 1 MiB reserved per stream and a 1 GiB per-stream cap). Set to 0 to use "
-          + "the legacy periodic message-count readiness check.")
+          + "20 MiB (with 1 MiB reserved per stream). Set to 0 to use the legacy periodic "
+          + "message-count readiness check.")
   @Default.Long(20L * 1024 * 1024)
   @NonNegative
   long getControlOutboundBufferSizeBytes();

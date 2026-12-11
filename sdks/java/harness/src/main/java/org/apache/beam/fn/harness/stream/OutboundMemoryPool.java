@@ -20,6 +20,7 @@ package org.apache.beam.fn.harness.stream;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
 
+import com.google.common.annotations.VisibleForTesting;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -29,7 +30,6 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import javax.annotation.concurrent.GuardedBy;
 import javax.annotation.concurrent.ThreadSafe;
@@ -78,25 +78,22 @@ import org.checkerframework.checker.nullness.qual.Nullable;
 @ThreadSafe
 final class OutboundMemoryPool {
   /** Default solely-reserved outbound buffer per stream (1 MiB). */
-  static final int DEFAULT_PER_STREAM_RESERVED_BYTES = 1024 * 1024;
-
-  /** Maximum queued outbound bytes allowed for a single stream (1 GiB). */
-  static final int MAX_PER_STREAM_QUEUED_BYTES = 1 << 30;
+  static final long DEFAULT_PER_STREAM_RESERVED_BYTES = 1024L * 1024;
 
   /** Maximum credit chunk leased from the pool per acquisition (2 MiB). */
-  static final long MAX_CHUNK_BYTES = 2L * 1024 * 1024;
+  private static final long MAX_CHUNK_BYTES = 2L * 1024 * 1024;
 
   /** Minimum credit chunk leased from the pool (capped by per-stream reservation and available). */
-  static final long MIN_CHUNK_BYTES = 64L * 1024;
+  private static final long MIN_CHUNK_BYTES = 64L * 1024;
 
   /**
    * Maximum messages drained per {@code sendLock} acquisition so a deep overflow queue cannot
    * starve the sender thread or delay returning drained memory to the pool.
    */
-  static final int MAX_DRAIN_BATCH_MESSAGES = 1024;
+  private static final int MAX_DRAIN_BATCH_MESSAGES = 1024;
 
   /** Maximum bytes drained per {@code sendLock} acquisition during background {@code onReady}. */
-  static final long MAX_DRAIN_BATCH_BYTES = 8L * 1024 * 1024;
+  private static final long MAX_DRAIN_BATCH_BYTES = 8L * 1024 * 1024;
 
   /**
    * Maximum additional large messages (above 75% of {@code perStreamReservedBytes}, where 1 MiB
@@ -104,17 +101,20 @@ final class OutboundMemoryPool {
    * {@code false}. Prevents stop-and-wait stalls on 1 MiB chunks while keeping in-flight gRPC bytes
    * tightly bounded and accounted in the pool.
    */
-  static final int MAX_PIPELINED_LARGE_MESSAGES = 7;
+  @VisibleForTesting static final int MAX_PIPELINED_LARGE_MESSAGES = 7;
 
   /** Upper bound on pipelined large-message bytes beyond {@code perStreamReservedBytes}. */
-  static final long MAX_PIPELINED_LARGE_BYTES = 8L * 1024 * 1024;
+  private static final long MAX_PIPELINED_LARGE_BYTES = 8L * 1024 * 1024;
 
   /** Length-prefixed gRPC frame header overhead per message (1 byte flag + 4 byte length). */
-  static final long GRPC_FRAME_HEADER_BYTES = 5L;
+  private static final long GRPC_FRAME_HEADER_BYTES = 5L;
+
+  private static final int WAITER_KEEP = 0;
+  private static final int WAITER_STALE = 1;
+  private static final int WAITER_WAKE = 2;
 
   private final long totalBytes;
-  private final int perStreamReservedBytes;
-  private final long maxPerStreamBorrowedBytes;
+  private final long perStreamReservedBytes;
 
   @GuardedBy("this")
   private final Set<StreamHandle> activeStreams =
@@ -142,53 +142,20 @@ final class OutboundMemoryPool {
   private long chunkSizeBytes;
 
   OutboundMemoryPool(long totalBytes) {
-    this(totalBytes, (int) Math.min(DEFAULT_PER_STREAM_RESERVED_BYTES, totalBytes));
+    this(totalBytes, Math.min(DEFAULT_PER_STREAM_RESERVED_BYTES, totalBytes));
   }
 
-  OutboundMemoryPool(long totalBytes, int perStreamReservedBytes) {
+  @VisibleForTesting
+  OutboundMemoryPool(long totalBytes, long perStreamReservedBytes) {
     checkArgument(totalBytes > 0, "totalBytes must be positive: %s", totalBytes);
     checkArgument(
-        perStreamReservedBytes > 0 && perStreamReservedBytes <= MAX_PER_STREAM_QUEUED_BYTES,
+        perStreamReservedBytes > 0 && perStreamReservedBytes <= Integer.MAX_VALUE,
         "perStreamReservedBytes must be in (0, %s]: %s",
-        MAX_PER_STREAM_QUEUED_BYTES,
+        Integer.MAX_VALUE,
         perStreamReservedBytes);
     this.totalBytes = totalBytes;
     this.perStreamReservedBytes = perStreamReservedBytes;
-    this.maxPerStreamBorrowedBytes =
-        Math.max(0L, (long) MAX_PER_STREAM_QUEUED_BYTES - perStreamReservedBytes);
     this.commonPoolCapacity = totalBytes;
-  }
-
-  long getTotalBytes() {
-    return totalBytes;
-  }
-
-  int getPerStreamReservedBytes() {
-    return perStreamReservedBytes;
-  }
-
-  synchronized int getActiveStreamCount() {
-    return activeStreams.size();
-  }
-
-  synchronized long getCommonPoolCapacity() {
-    return commonPoolCapacity;
-  }
-
-  synchronized long getSoftReservePerStream() {
-    return softReservePerStream;
-  }
-
-  synchronized long getSlopCapacity() {
-    return slopCapacity;
-  }
-
-  synchronized long getTotalBorrowed() {
-    return totalBorrowed;
-  }
-
-  synchronized long getSlopUsed() {
-    return slopUsed;
   }
 
   /** Creates a {@link ClientInterceptor} backed by this shared memory pool. */
@@ -196,140 +163,205 @@ final class OutboundMemoryPool {
     return new SharedOutboundBufferInterceptor(this);
   }
 
-  /** Per-stream accounting state tracked by {@link OutboundMemoryPool}. */
-  static final class StreamHandle {
+  @VisibleForTesting
+  long getPerStreamReservedBytes() {
+    return perStreamReservedBytes;
+  }
+
+  @VisibleForTesting
+  synchronized int getActiveStreamCount() {
+    return activeStreams.size();
+  }
+
+  @VisibleForTesting
+  synchronized long getCommonPoolCapacity() {
+    return commonPoolCapacity;
+  }
+
+  @VisibleForTesting
+  synchronized long getSoftReservePerStream() {
+    return softReservePerStream;
+  }
+
+  @VisibleForTesting
+  synchronized long getSlopCapacity() {
+    return slopCapacity;
+  }
+
+  @VisibleForTesting
+  synchronized long getTotalBorrowed() {
+    return totalBorrowed;
+  }
+
+  @VisibleForTesting
+  synchronized long getSlopUsed() {
+    return slopUsed;
+  }
+
+  @VisibleForTesting
+  StreamHandle newStreamHandle(Runnable readyNotifier) {
+    return new StreamHandle(readyNotifier);
+  }
+
+  /** Per-stream accounting state tracked by the owning {@link OutboundMemoryPool}. */
+  @VisibleForTesting
+  final class StreamHandle {
     private final Runnable readyNotifier;
 
-    // Guarded by the owning OutboundMemoryPool monitor.
+    @GuardedBy("OutboundMemoryPool.this")
     private long borrowedBytes;
+
+    @GuardedBy("OutboundMemoryPool.this")
     private boolean registered;
+
+    @GuardedBy("OutboundMemoryPool.this")
     private boolean closed;
+
+    @GuardedBy("OutboundMemoryPool.this")
     private boolean waiting;
 
-    StreamHandle(Runnable readyNotifier) {
+    private StreamHandle(Runnable readyNotifier) {
       this.readyNotifier = readyNotifier;
     }
 
-    long getBorrowedBytes(OutboundMemoryPool pool) {
-      synchronized (pool) {
+    @VisibleForTesting
+    long getBorrowedBytes() {
+      synchronized (OutboundMemoryPool.this) {
         return borrowedBytes;
       }
     }
-  }
 
-  void register(StreamHandle handle) {
-    synchronized (this) {
-      if (handle.closed || handle.registered) {
-        return;
+    private int pollWaiterStatus() {
+      synchronized (OutboundMemoryPool.this) {
+        if (closed || !registered) {
+          waiting = false;
+          return WAITER_STALE;
+        }
+        if (availableLocked() > 0) {
+          waiting = false;
+          return WAITER_WAKE;
+        }
+        return WAITER_KEEP;
       }
-      handle.registered = true;
-      activeStreams.add(handle);
-      recalculateLimitsLocked();
     }
-  }
 
-  void unregister(StreamHandle handle) {
-    runNotifiers(unregisterCollectWaiters(handle));
-  }
-
-  @Nullable List<Runnable> unregisterCollectWaiters(StreamHandle handle) {
-    synchronized (this) {
-      if (handle.closed) {
-        return null;
+    @VisibleForTesting
+    void register() {
+      synchronized (OutboundMemoryPool.this) {
+        if (closed || registered) {
+          return;
+        }
+        registered = true;
+        activeStreams.add(this);
+        recalculateLimitsLocked();
       }
-      handle.closed = true;
-      if (handle.waiting) {
-        waitingStreams.remove(handle);
-        handle.waiting = false;
-      }
-      if (!handle.registered) {
-        return null;
-      }
-      handle.registered = false;
-      activeStreams.remove(handle);
-      if (handle.borrowedBytes > 0) {
-        totalBorrowed -= handle.borrowedBytes;
-        handle.borrowedBytes = 0L;
-      }
-      recalculateLimitsLocked();
-      return drainWakeableWaitersLocked();
     }
-  }
 
-  long tryAcquireChunk(StreamHandle handle) {
-    synchronized (this) {
-      if (handle.closed || !handle.registered) {
+    @VisibleForTesting
+    void unregister() {
+      runNotifiers(unregisterCollectWaiters());
+    }
+
+    private @Nullable List<Runnable> unregisterCollectWaiters() {
+      synchronized (OutboundMemoryPool.this) {
+        if (closed) {
+          return null;
+        }
+        closed = true;
+        if (waiting) {
+          waitingStreams.remove(this);
+          waiting = false;
+        }
+        if (!registered) {
+          return null;
+        }
+        registered = false;
+        activeStreams.remove(this);
+        if (borrowedBytes > 0) {
+          totalBorrowed -= borrowedBytes;
+          borrowedBytes = 0L;
+        }
+        recalculateLimitsLocked();
+        return drainWakeableWaitersLocked();
+      }
+    }
+
+    @VisibleForTesting
+    long tryAcquireChunk() {
+      synchronized (OutboundMemoryPool.this) {
+        if (closed || !registered) {
+          return 0L;
+        }
+        long desired = Math.min(chunkSizeBytes, availableLocked());
+        if (desired > 0) {
+          adjustBorrowedLocked(desired);
+          if (waiting) {
+            waitingStreams.remove(this);
+            waiting = false;
+          }
+          return desired;
+        }
+        if (!waiting) {
+          waitingStreams.add(this);
+          waiting = true;
+        }
         return 0L;
       }
-      long desired = Math.min(chunkSizeBytes, availableForStreamLocked(handle));
-      if (desired > 0) {
-        adjustBorrowedLocked(handle, desired);
-        if (handle.waiting) {
-          waitingStreams.remove(handle);
-          handle.waiting = false;
-        }
-        return desired;
-      }
-      if (!handle.waiting) {
-        waitingStreams.add(handle);
-        handle.waiting = true;
-      }
-      return 0L;
     }
-  }
 
-  void recordOverdraft(StreamHandle handle, long extraBytes) {
-    if (extraBytes <= 0) {
-      return;
-    }
-    synchronized (this) {
-      if (handle.closed || !handle.registered) {
+    private void recordOverdraft(long extraBytes) {
+      if (extraBytes <= 0) {
         return;
       }
-      adjustBorrowedLocked(handle, extraBytes);
+      synchronized (OutboundMemoryPool.this) {
+        if (closed || !registered) {
+          return;
+        }
+        adjustBorrowedLocked(extraBytes);
+      }
     }
-  }
 
-  void releaseBytes(StreamHandle handle, long bytes) {
-    runNotifiers(releaseBytesCollectWaiters(handle, bytes));
-  }
-
-  @Nullable List<Runnable> releaseBytesCollectWaiters(StreamHandle handle, long bytes) {
-    if (bytes <= 0) {
-      return null;
+    @VisibleForTesting
+    void releaseBytes(long bytes) {
+      runNotifiers(releaseBytesCollectWaiters(bytes));
     }
-    synchronized (this) {
-      if (handle.closed || !handle.registered) {
+
+    private @Nullable List<Runnable> releaseBytesCollectWaiters(long bytes) {
+      if (bytes <= 0) {
         return null;
       }
-      long released = Math.min(bytes, handle.borrowedBytes);
-      if (released <= 0) {
-        return null;
+      synchronized (OutboundMemoryPool.this) {
+        if (closed || !registered) {
+          return null;
+        }
+        long released = Math.min(bytes, borrowedBytes);
+        if (released <= 0) {
+          return null;
+        }
+        adjustBorrowedLocked(-released);
+        return drainWakeableWaitersLocked();
       }
-      adjustBorrowedLocked(handle, -released);
-      return drainWakeableWaitersLocked();
     }
-  }
 
-  @GuardedBy("this")
-  private long availableForStreamLocked(StreamHandle handle) {
-    if (commonPoolCapacity <= 0) {
-      return 0L;
+    @GuardedBy("OutboundMemoryPool.this")
+    private long availableLocked() {
+      if (commonPoolCapacity <= 0) {
+        return 0L;
+      }
+      long ownAvail = Math.max(0L, softReservePerStream - borrowedBytes);
+      long slopAvail = Math.max(0L, slopCapacity - slopUsed);
+      long poolRemaining = Math.max(0L, commonPoolCapacity - totalBorrowed);
+      return Math.min(ownAvail + slopAvail, poolRemaining);
     }
-    long ownAvail = Math.max(0L, softReservePerStream - handle.borrowedBytes);
-    long slopAvail = Math.max(0L, slopCapacity - slopUsed);
-    long poolRemaining = Math.max(0L, commonPoolCapacity - totalBorrowed);
-    long perStreamCapRemaining = Math.max(0L, maxPerStreamBorrowedBytes - handle.borrowedBytes);
-    return Math.min(Math.min(ownAvail + slopAvail, poolRemaining), perStreamCapRemaining);
-  }
 
-  @GuardedBy("this")
-  private void adjustBorrowedLocked(StreamHandle handle, long deltaBytes) {
-    long oldSlop = Math.max(0L, handle.borrowedBytes - softReservePerStream);
-    handle.borrowedBytes += deltaBytes;
-    long newSlop = Math.max(0L, handle.borrowedBytes - softReservePerStream);
-    totalBorrowed += deltaBytes;
-    slopUsed += (newSlop - oldSlop);
+    @GuardedBy("OutboundMemoryPool.this")
+    private void adjustBorrowedLocked(long deltaBytes) {
+      long oldSlop = Math.max(0L, borrowedBytes - softReservePerStream);
+      borrowedBytes += deltaBytes;
+      long newSlop = Math.max(0L, borrowedBytes - softReservePerStream);
+      totalBorrowed += deltaBytes;
+      slopUsed += (newSlop - oldSlop);
+    }
   }
 
   @GuardedBy("this")
@@ -341,14 +373,12 @@ final class OutboundMemoryPool {
     Iterator<StreamHandle> iterator = waitingStreams.iterator();
     while (iterator.hasNext()) {
       StreamHandle waiter = iterator.next();
-      if (waiter.closed || !waiter.registered) {
-        iterator.remove();
-        waiter.waiting = false;
+      int status = waiter.pollWaiterStatus();
+      if (status == WAITER_KEEP) {
         continue;
       }
-      if (availableForStreamLocked(waiter) > 0) {
-        iterator.remove();
-        waiter.waiting = false;
+      iterator.remove();
+      if (status == WAITER_WAKE) {
         if (toWake == null) {
           toWake = new ArrayList<>();
         }
@@ -369,15 +399,16 @@ final class OutboundMemoryPool {
       chunkSizeBytes = 0L;
       return;
     }
-    long totalReserved = (long) n * perStreamReservedBytes;
+    long totalReserved = n * perStreamReservedBytes;
     commonPoolCapacity = Math.max(0L, totalBytes - totalReserved);
     long totalSoftTargetPerStream = totalBytes / (2L * n);
     softReservePerStream = Math.max(0L, totalSoftTargetPerStream - perStreamReservedBytes);
     slopCapacity = commonPoolCapacity - (long) n * softReservePerStream;
     long newSlopUsed = 0L;
     for (StreamHandle stream : activeStreams) {
-      if (stream.borrowedBytes > softReservePerStream) {
-        newSlopUsed += stream.borrowedBytes - softReservePerStream;
+      long streamBorrowed = stream.getBorrowedBytes();
+      if (streamBorrowed > softReservePerStream) {
+        newSlopUsed += streamBorrowed - softReservePerStream;
       }
     }
     slopUsed = newSlopUsed;
@@ -394,7 +425,7 @@ final class OutboundMemoryPool {
     return Math.max(minChunk, Math.min(MAX_CHUNK_BYTES, target));
   }
 
-  static void runNotifiers(@Nullable List<Runnable> notifiers) {
+  private static void runNotifiers(@Nullable List<Runnable> notifiers) {
     if (notifiers == null) {
       return;
     }
@@ -403,7 +434,7 @@ final class OutboundMemoryPool {
     }
   }
 
-  static long estimateMessageSizeBytes(@Nullable Object message) {
+  private static long estimateMessageSizeBytes(@Nullable Object message) {
     if (message instanceof MessageLite) {
       return ((MessageLite) message).getSerializedSize() + GRPC_FRAME_HEADER_BYTES;
     }
@@ -424,12 +455,48 @@ final class OutboundMemoryPool {
         return next.newCall(method, callOptions);
       }
       ClientCall<ReqT, RespT> delegate =
-          next.newCall(method, callOptions.withOnReadyThreshold(pool.getPerStreamReservedBytes()));
-      if (pool.getTotalBytes() <= pool.getPerStreamReservedBytes()) {
+          next.newCall(method, callOptions.withOnReadyThreshold((int) pool.perStreamReservedBytes));
+      if (pool.totalBytes <= pool.perStreamReservedBytes) {
         // Common pool capacity is always 0 when total <= per-stream reservation; no wrapper needed.
         return delegate;
       }
       return new PooledClientCall<>(delegate, pool);
+    }
+  }
+
+  /**
+   * Leaf-locked gate serializing {@link ClientCall.Listener#onReady()} invocations across gRPC's
+   * stream callback thread and cross-stream pool wakeups, and preventing {@code onReady()} from
+   * racing with or running after {@link ClientCall.Listener#onClose}.
+   */
+  @ThreadSafe
+  private static final class ReadyGate<RespT> {
+    private final Object lock = new Object();
+
+    @GuardedBy("lock")
+    private ClientCall.@Nullable Listener<RespT> listener;
+
+    @GuardedBy("lock")
+    private boolean closed;
+
+    void setListener(ClientCall.Listener<RespT> listener) {
+      synchronized (lock) {
+        this.listener = listener;
+      }
+    }
+
+    void notifyReady() {
+      synchronized (lock) {
+        if (listener != null && !closed) {
+          listener.onReady();
+        }
+      }
+    }
+
+    void markClosed() {
+      synchronized (lock) {
+        closed = true;
+      }
     }
   }
 
@@ -443,7 +510,7 @@ final class OutboundMemoryPool {
    *   <li>{@code DirectStreamObserver.lock} (external caller)
    *   <li>{@code sendLock} -> {@code OutboundMemoryPool} monitor / {@code delegate.isReady()} /
    *       {@code delegate.sendMessage()}
-   *   <li>{@code readyCallbackLock} (leaf lock serializing {@code Listener.onReady()} against
+   *   <li>{@code readyGate.lock} (leaf lock serializing {@code Listener.onReady()} against
    *       cross-stream pool wakeups and {@code Listener.onClose()}; never acquired while holding
    *       {@code sendLock} or the pool monitor)
    * </ol>
@@ -453,12 +520,10 @@ final class OutboundMemoryPool {
    */
   private static final class PooledClientCall<ReqT, RespT>
       extends ForwardingClientCall.SimpleForwardingClientCall<ReqT, RespT> {
-    private final OutboundMemoryPool pool;
+    private final long perStreamReservedBytes;
     private final long largeMsgPipelineThreshold;
-    private final Object readyCallbackLock;
-    private final AtomicReference<@Nullable Listener<RespT>> delegateListenerRef;
-    private final AtomicBoolean closed;
-    private final AtomicBoolean listenerClosed;
+    private final ReadyGate<RespT> readyGate;
+    private final AtomicBoolean closed = new AtomicBoolean();
     private final StreamHandle handle;
 
     private final ReentrantLock sendLock = new ReentrantLock();
@@ -507,32 +572,17 @@ final class OutboundMemoryPool {
 
     private PooledClientCall(ClientCall<ReqT, RespT> delegate, OutboundMemoryPool pool) {
       super(delegate);
-      this.pool = pool;
-      this.largeMsgPipelineThreshold = (pool.getPerStreamReservedBytes() * 3L) / 4L;
-      Object callbackLock = new Object();
-      AtomicReference<@Nullable Listener<RespT>> listenerRef = new AtomicReference<>();
-      AtomicBoolean closedFlag = new AtomicBoolean();
-      AtomicBoolean listenerClosedFlag = new AtomicBoolean();
-      this.readyCallbackLock = callbackLock;
-      this.delegateListenerRef = listenerRef;
-      this.closed = closedFlag;
-      this.listenerClosed = listenerClosedFlag;
-      this.handle =
-          new StreamHandle(
-              () -> {
-                synchronized (callbackLock) {
-                  @Nullable Listener<RespT> listener = listenerRef.get();
-                  if (listener != null && !listenerClosedFlag.get() && !closedFlag.get()) {
-                    listener.onReady();
-                  }
-                }
-              });
+      this.perStreamReservedBytes = pool.perStreamReservedBytes;
+      this.largeMsgPipelineThreshold = (perStreamReservedBytes * 3L) / 4L;
+      ReadyGate<RespT> gate = new ReadyGate<>();
+      this.readyGate = gate;
+      this.handle = pool.newStreamHandle(gate::notifyReady);
     }
 
     @Override
     public void start(Listener<RespT> responseListener, Metadata headers) {
-      this.delegateListenerRef.set(responseListener);
-      pool.register(handle);
+      readyGate.setListener(responseListener);
+      handle.register();
       try {
         super.start(
             new ForwardingClientCallListener.SimpleForwardingClientCallListener<RespT>(
@@ -544,19 +594,12 @@ final class OutboundMemoryPool {
                   drainRequested.set(true);
                   tryDrainOverflow();
                 }
-                synchronized (readyCallbackLock) {
-                  if (!listenerClosed.get()) {
-                    super.onReady();
-                  }
-                }
+                readyGate.notifyReady();
               }
 
               @Override
               public void onClose(Status status, Metadata trailers) {
                 closeAndUnregister();
-                synchronized (readyCallbackLock) {
-                  listenerClosed.set(true);
-                }
                 super.onClose(status, trailers);
               }
             },
@@ -614,7 +657,7 @@ final class OutboundMemoryPool {
     public void sendMessage(ReqT message) {
       if (!overflowActive && delegateWasReady) {
         delegate().sendMessage(message);
-        long excess = estimateMessageSizeBytes(message) - pool.getPerStreamReservedBytes();
+        long excess = estimateMessageSizeBytes(message) - perStreamReservedBytes;
         if (excess >= MIN_CHUNK_BYTES) {
           recordInFlightOversized(excess);
         }
@@ -712,7 +755,7 @@ final class OutboundMemoryPool {
     private @Nullable List<Runnable> sendDirectAndAccountExcessLocked(ReqT message, long size) {
       @Nullable List<Runnable> toWake = releaseInFlightPoolBytesLocked();
       delegate().sendMessage(message);
-      long excess = size - pool.getPerStreamReservedBytes();
+      long excess = size - perStreamReservedBytes;
       if (excess >= MIN_CHUNK_BYTES && !delegate().isReady()) {
         consumeCreditForLocked(excess);
         inFlightPoolBytes += excess;
@@ -757,7 +800,7 @@ final class OutboundMemoryPool {
       } else {
         long overdraft = size - localCreditRemaining;
         localCreditRemaining = 0L;
-        pool.recordOverdraft(handle, overdraft);
+        handle.recordOverdraft(overdraft);
       }
     }
 
@@ -766,7 +809,7 @@ final class OutboundMemoryPool {
       long toRelease = inFlightPoolBytes;
       inFlightPoolBytes = 0L;
       inFlightPipelinedMessages = 0;
-      return toRelease > 0 ? pool.releaseBytesCollectWaiters(handle, toRelease) : null;
+      return toRelease > 0 ? handle.releaseBytesCollectWaiters(toRelease) : null;
     }
 
     @GuardedBy("sendLock")
@@ -800,7 +843,7 @@ final class OutboundMemoryPool {
       if (localCreditRemaining > 0) {
         return true;
       }
-      long granted = pool.tryAcquireChunk(handle);
+      long granted = handle.tryAcquireChunk();
       if (granted > 0) {
         localCreditRemaining = granted;
         return true;
@@ -883,10 +926,10 @@ final class OutboundMemoryPool {
         delegate().sendMessage(msg);
         drainedMessages++;
         drainedBytes += msgSize;
-        long excess = msgSize - pool.getPerStreamReservedBytes();
+        long excess = msgSize - perStreamReservedBytes;
         if (excess >= MIN_CHUNK_BYTES && !delegate().isReady()) {
           inFlightPoolBytes += excess;
-          bytesToRelease += pool.getPerStreamReservedBytes();
+          bytesToRelease += perStreamReservedBytes;
         } else {
           bytesToRelease += msgSize;
         }
@@ -910,7 +953,7 @@ final class OutboundMemoryPool {
         }
       }
       updateOverflowActiveLocked();
-      return bytesToRelease > 0 ? pool.releaseBytesCollectWaiters(handle, bytesToRelease) : null;
+      return bytesToRelease > 0 ? handle.releaseBytesCollectWaiters(bytesToRelease) : null;
     }
 
     private void closeAndUnregister() {
@@ -927,10 +970,11 @@ final class OutboundMemoryPool {
         inFlightPipelinedMessages = 0;
         halfClosePending = false;
         overflowActive = false;
-        toWake = pool.unregisterCollectWaiters(handle);
+        toWake = handle.unregisterCollectWaiters();
       } finally {
         sendLock.unlock();
       }
+      readyGate.markClosed();
       runNotifiers(toWake);
     }
   }

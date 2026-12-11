@@ -91,21 +91,21 @@ public class HarnessStreamFactoriesTest {
     assertDirectMaxMessages(factories.getControl().getOutboundObserverFactory(), 0);
 
     assertEquals(
-        Integer.valueOf(HarnessStreamFactories.PER_STREAM_RESERVED_BYTES),
+        Integer.valueOf((int) HarnessStreamFactories.PER_STREAM_RESERVED_BYTES),
         captureOnReadyThreshold(
             factories.getData().getChannelFactory(),
             BeamFnDataGrpc.getDataMethod(),
             CallOptions.DEFAULT,
             capturedOptions));
     assertEquals(
-        Integer.valueOf(HarnessStreamFactories.PER_STREAM_RESERVED_BYTES),
+        Integer.valueOf((int) HarnessStreamFactories.PER_STREAM_RESERVED_BYTES),
         captureOnReadyThreshold(
             factories.getState().getChannelFactory().withDirectExecutor(),
             BeamFnStateGrpc.getStateMethod(),
             CallOptions.DEFAULT,
             capturedOptions));
     assertEquals(
-        Integer.valueOf(HarnessStreamFactories.PER_STREAM_RESERVED_BYTES),
+        Integer.valueOf((int) HarnessStreamFactories.PER_STREAM_RESERVED_BYTES),
         captureOnReadyThreshold(
             factories.getControl().getChannelFactory(),
             BeamFnControlGrpc.getControlMethod(),
@@ -167,13 +167,12 @@ public class HarnessStreamFactoriesTest {
   }
 
   @Test
-  public void testClampsThresholdAboveMaxOnReadyThreshold() {
+  public void testLargeTotalBufferSizeUsesPerStreamReservedThreshold() {
     AtomicReference<CallOptions> capturedOptions = new AtomicReference<>();
     ManagedChannelFactory baseFactory = captureChannelFactory(capturedOptions);
     PipelineOptions options =
         PipelineOptionsFactory.fromArgs(
-                "--dataOutboundBufferSizeBytes="
-                    + (HarnessStreamFactories.MAX_ON_READY_THRESHOLD_BYTES + 1L),
+                "--dataOutboundBufferSizeBytes=" + (3L * 1024 * 1024 * 1024),
                 "--stateOutboundBufferSizeBytes=" + (Integer.MAX_VALUE + 1L))
             .create();
 
@@ -182,14 +181,14 @@ public class HarnessStreamFactoriesTest {
     assertDirectMaxMessages(factories.getData().getOutboundObserverFactory(), 0);
     assertDirectMaxMessages(factories.getState().getOutboundObserverFactory(), 0);
     assertEquals(
-        Integer.valueOf(HarnessStreamFactories.PER_STREAM_RESERVED_BYTES),
+        Integer.valueOf((int) HarnessStreamFactories.PER_STREAM_RESERVED_BYTES),
         captureOnReadyThreshold(
             factories.getData().getChannelFactory(),
             BeamFnDataGrpc.getDataMethod(),
             CallOptions.DEFAULT,
             capturedOptions));
     assertEquals(
-        Integer.valueOf(HarnessStreamFactories.PER_STREAM_RESERVED_BYTES),
+        Integer.valueOf((int) HarnessStreamFactories.PER_STREAM_RESERVED_BYTES),
         captureOnReadyThreshold(
             factories.getState().getChannelFactory(),
             BeamFnStateGrpc.getStateMethod(),
