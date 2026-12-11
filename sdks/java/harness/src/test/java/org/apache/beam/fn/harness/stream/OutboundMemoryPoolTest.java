@@ -19,6 +19,7 @@ package org.apache.beam.fn.harness.stream;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import java.util.ArrayList;
@@ -26,8 +27,10 @@ import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import org.apache.beam.fn.harness.stream.OutboundMemoryPool.StreamHandle;
 import org.apache.beam.model.fnexecution.v1.BeamFnApi.Elements;
 import org.apache.beam.model.fnexecution.v1.BeamFnDataGrpc;
@@ -575,6 +578,342 @@ public class OutboundMemoryPoolTest {
     assertEquals(0L, pool.getTotalBorrowed());
   }
 
+  @Test
+  public void testMultiBatchDrainNeverStrandsMessagesWhenSenderAcquiresSendLock() {
+    // Regression test: when more than MAX_DRAIN_BATCH_MESSAGES (1024) small messages are queued
+    // and delegate becomes ready, a sender calling isReady()/sendMessage() must continue draining
+    // via drainRequested instead of leaving remaining messages stranded while delegate.isReady()
+    // stays true.
+    OutboundMemoryPool pool = new OutboundMemoryPool(10L * MIB, MIB);
+    ClientInterceptor interceptor = pool.newInterceptor();
+    List<FakeClientCall> createdCalls = new ArrayList<>();
+    Channel fakeChannel = createFakeChannel(createdCalls);
+
+    ClientCall<Elements, Elements> call =
+        interceptor.interceptCall(BeamFnDataGrpc.getDataMethod(), CallOptions.DEFAULT, fakeChannel);
+    FakeClientCall fake = createdCalls.get(0);
+    call.start(countingListener(new AtomicInteger()), new Metadata());
+
+    fake.ready = true;
+    fake.listener.onReady();
+
+    // Queue 1500 small messages (> 1024 batch limit) while delegate is not ready.
+    fake.ready = false;
+    int queuedCount = 1500;
+    for (int i = 0; i < queuedCount; i++) {
+      assertTrue(call.isReady());
+      call.sendMessage(createElements("q-" + i, 64));
+    }
+    assertEquals(0, fake.sentMessages.size());
+
+    // Delegate becomes ready, and sender calls sendMessage() directly (as if it stole sendLock
+    // between tryDrainOverflow() batches). All queued messages plus the new message must drain.
+    fake.ready = true;
+    call.sendMessage(createElements("q-" + queuedCount, 64));
+    assertEquals(queuedCount + 1, fake.sentMessages.size());
+    for (int i = 0; i <= queuedCount; i++) {
+      assertEquals("q-" + i, fake.sentMessages.get(i).getData(0).getInstructionId());
+    }
+    assertEquals(0L, pool.getTotalBorrowed());
+  }
+
+  @Test
+  public void testHalfCloseReleasesLocalCreditAndPostHalfCloseInFlightBytes() {
+    // Regression test: real gRPC ClientCallImpl.isReady() permanently returns false once
+    // halfClose() is called. Verify both unused localCreditRemaining and inFlightPoolBytes are
+    // still released back to the pool and waiting streams are woken.
+    OutboundMemoryPool pool = new OutboundMemoryPool(6L * MIB, MIB);
+    ClientInterceptor interceptor = pool.newInterceptor();
+    List<FakeClientCall> createdCalls = new ArrayList<>();
+    Channel fakeChannel = createFakeChannel(createdCalls);
+
+    ClientCall<Elements, Elements> call1 =
+        interceptor.interceptCall(BeamFnDataGrpc.getDataMethod(), CallOptions.DEFAULT, fakeChannel);
+    FakeClientCall fake1 = createdCalls.get(0);
+    call1.start(countingListener(new AtomicInteger()), new Metadata());
+    fake1.ready = true;
+    fake1.listener.onReady();
+
+    ClientCall<Elements, Elements> call2 =
+        interceptor.interceptCall(BeamFnDataGrpc.getDataMethod(), CallOptions.DEFAULT, fakeChannel);
+    FakeClientCall fake2 = createdCalls.get(1);
+    AtomicInteger call2Wakeups = new AtomicInteger();
+    call2.start(countingListener(call2Wakeups), new Metadata());
+    fake2.ready = true;
+    fake2.listener.onReady();
+
+    // Send an oversized 3 MiB message on call1 while delegate is ready (delegate turns not-ready,
+    // leaving ~2 MiB in inFlightPoolBytes), then lease local credit for another message.
+    fake1.notReadyAfterNextSend = true;
+    assertTrue(call1.isReady());
+    call1.sendMessage(createElements("big", 3 * MIB));
+    assertTrue(call1.isReady());
+    assertTrue(pool.getTotalBorrowed() >= 2L * MIB);
+
+    // Fill call2 until it blocks waiting on the pool.
+    fake2.ready = false;
+    while (call2.isReady()) {
+      call2.sendMessage(createElements("c2", 512 * 1024));
+    }
+    assertFalse(call2.isReady());
+    long borrowedBeforeHalfClose = pool.getTotalBorrowed();
+
+    // Half-close call1 while delegate is still not ready: delegate.halfClose() runs immediately
+    // (making fake1.isReady() permanently false), unused localCreditRemaining is released right
+    // away (waking call2), call1.isReady() returns false, and sendMessage() rejects further writes.
+    int wakeupsBeforeHalfClose = call2Wakeups.get();
+    call1.halfClose();
+    assertTrue(fake1.halfClosed);
+    assertFalse(fake1.isReady());
+    assertFalse(call1.isReady());
+    assertThrows(
+        IllegalStateException.class, () -> call1.sendMessage(createElements("after-hc", 64)));
+    assertTrue(
+        "Expected unused localCreditRemaining to be released on halfClose()",
+        pool.getTotalBorrowed() < borrowedBeforeHalfClose);
+    assertTrue(call2Wakeups.get() > wakeupsBeforeHalfClose);
+
+    // Let call2 consume the newly freed credit until it blocks waiting on call1's
+    // inFlightPoolBytes.
+    while (call2.isReady()) {
+      call2.sendMessage(createElements("c2-more", 512 * 1024));
+    }
+    assertFalse(call2.isReady());
+
+    // When transport finishes flushing call1's in-flight 3 MiB message, gRPC fires onReady() even
+    // though delegate.isReady() remains false due to halfClosed. Verify inFlightPoolBytes is
+    // released and call2 is woken.
+    int call2WakeupsBefore = call2Wakeups.get();
+    fake1.notReadyAfterNextSend = false;
+    fake1.ready = true;
+    assertFalse("FakeClientCall.isReady() must remain false after halfClose()", fake1.isReady());
+    fake1.listener.onReady();
+    assertTrue(call2Wakeups.get() > call2WakeupsBefore);
+    assertTrue(call2.isReady());
+
+    // Unregister call2 and verify call1 retained zero borrowed bytes even before onClose().
+    fake2.listener.onClose(Status.OK, new Metadata());
+    assertEquals(0L, pool.getTotalBorrowed());
+    fake1.listener.onClose(Status.OK, new Metadata());
+    assertEquals(0, pool.getActiveStreamCount());
+  }
+
+  @Test
+  public void testReentrantDirectExecutorOnReadyAndOnClosePreserveOrderingAndAccounting() {
+    // Regression test: under directExecutor()/InProcessTransport, delegate.sendMessage() can
+    // synchronously invoke Listener.onReady() or Listener.onClose() on the same thread while
+    // sendLock is held.
+    OutboundMemoryPool pool = new OutboundMemoryPool(12L * MIB, MIB);
+    ClientInterceptor interceptor = pool.newInterceptor();
+    List<FakeClientCall> createdCalls = new ArrayList<>();
+    Channel fakeChannel = createFakeChannel(createdCalls);
+
+    ClientCall<Elements, Elements> call =
+        interceptor.interceptCall(BeamFnDataGrpc.getDataMethod(), CallOptions.DEFAULT, fakeChannel);
+    FakeClientCall fake = createdCalls.get(0);
+    call.start(countingListener(new AtomicInteger()), new Metadata());
+    fake.ready = true;
+    fake.listener.onReady();
+
+    // Queue 10 large (1 MiB) messages while delegate is not ready (7 pipeline, 3 queue).
+    fake.ready = false;
+    for (int i = 0; i < 10; i++) {
+      assertTrue(call.isReady());
+      call.sendMessage(createElements("re-" + i, MIB));
+    }
+    assertEquals(OutboundMemoryPool.MAX_PIPELINED_LARGE_MESSAGES, fake.sentMessages.size());
+
+    // Simulate synchronous re-entrant onReady() inside delegate.sendMessage() during drain.
+    AtomicInteger reentrantCalls = new AtomicInteger();
+    fake.onSendHook =
+        msg -> {
+          if (reentrantCalls.getAndIncrement() < 3) {
+            fake.ready = true;
+            fake.listener.onReady();
+          }
+        };
+    fake.ready = true;
+    fake.listener.onReady();
+
+    assertEquals(10, fake.sentMessages.size());
+    for (int i = 0; i < 10; i++) {
+      assertEquals("re-" + i, fake.sentMessages.get(i).getData(0).getInstructionId());
+    }
+    assertEquals(0L, pool.getTotalBorrowed());
+
+    // Now test synchronous onClose() triggered inside delegate.sendMessage() during drain.
+    fake.onSendHook = null;
+    fake.ready = false;
+    assertTrue(call.isReady());
+    call.sendMessage(createElements("close-trigger", 256 * 1024));
+    assertTrue(pool.getTotalBorrowed() > 0L);
+
+    fake.onSendHook = msg -> fake.listener.onClose(Status.OK, new Metadata());
+    fake.ready = true;
+    fake.listener.onReady();
+
+    assertEquals(0, pool.getActiveStreamCount());
+    assertEquals(0L, pool.getTotalBorrowed());
+    assertFalse(call.isReady());
+  }
+
+  @Test
+  public void testDrainExceptionStillReleasesEarlierBytesAndWakesWaiters() {
+    OutboundMemoryPool pool = new OutboundMemoryPool(3L * MIB, MIB);
+    ClientInterceptor interceptor = pool.newInterceptor();
+    List<FakeClientCall> createdCalls = new ArrayList<>();
+    Channel fakeChannel = createFakeChannel(createdCalls);
+
+    ClientCall<Elements, Elements> call1 =
+        interceptor.interceptCall(BeamFnDataGrpc.getDataMethod(), CallOptions.DEFAULT, fakeChannel);
+    FakeClientCall fake1 = createdCalls.get(0);
+    call1.start(countingListener(new AtomicInteger()), new Metadata());
+    fake1.ready = true;
+    fake1.listener.onReady();
+
+    ClientCall<Elements, Elements> call2 =
+        interceptor.interceptCall(BeamFnDataGrpc.getDataMethod(), CallOptions.DEFAULT, fakeChannel);
+    FakeClientCall fake2 = createdCalls.get(1);
+    AtomicInteger call2Wakeups = new AtomicInteger();
+    call2.start(countingListener(call2Wakeups), new Metadata());
+    fake2.ready = true;
+    fake2.listener.onReady();
+
+    // Fill call1's pool capacity (commonPool=1 MiB across 2 streams).
+    fake1.ready = false;
+    assertTrue(call1.isReady());
+    call1.sendMessage(createElements("ok-0", 512 * 1024));
+    assertTrue(call1.isReady());
+    call1.sendMessage(createElements("fail-1", 512 * 1024));
+
+    fake2.ready = false;
+    assertFalse(call2.isReady());
+
+    // Fail on the second message during drain; first message and failed message bytes must still
+    // be released and call2 must be woken.
+    fake1.onSendHook =
+        msg -> {
+          if ("fail-1".equals(msg.getData(0).getInstructionId())) {
+            throw new IllegalStateException("boom");
+          }
+        };
+    int wakeupsBefore = call2Wakeups.get();
+    fake1.ready = true;
+    assertThrows(IllegalStateException.class, () -> fake1.listener.onReady());
+    assertEquals(0L, pool.getTotalBorrowed());
+    assertTrue(call2Wakeups.get() > wakeupsBefore);
+    assertTrue(call2.isReady());
+  }
+
+  @Test
+  public void testCancelWaitsForInProgressDrainEvenWhenOnCloseWonCloseRace() throws Exception {
+    OutboundMemoryPool pool = new OutboundMemoryPool(4L * MIB, MIB);
+    ClientInterceptor interceptor = pool.newInterceptor();
+    List<FakeClientCall> createdCalls = new ArrayList<>();
+    Channel fakeChannel = createFakeChannel(createdCalls);
+
+    ClientCall<Elements, Elements> call =
+        interceptor.interceptCall(BeamFnDataGrpc.getDataMethod(), CallOptions.DEFAULT, fakeChannel);
+    FakeClientCall fake = createdCalls.get(0);
+    call.start(countingListener(new AtomicInteger()), new Metadata());
+    fake.ready = true;
+    fake.listener.onReady();
+
+    fake.ready = false;
+    assertTrue(call.isReady());
+    call.sendMessage(createElements("in-drain", 256 * 1024));
+
+    CountDownLatch enteredSend = new CountDownLatch(1);
+    CountDownLatch releaseSend = new CountDownLatch(1);
+    AtomicBoolean cancelledWhileSending = new AtomicBoolean();
+    fake.onSendHook =
+        msg -> {
+          enteredSend.countDown();
+          try {
+            assertTrue(releaseSend.await(10, TimeUnit.SECONDS));
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+          }
+          if (fake.cancelled) {
+            cancelledWhileSending.set(true);
+          }
+        };
+
+    Thread drainThread =
+        new Thread(
+            () -> {
+              fake.ready = true;
+              fake.listener.onReady();
+            });
+    drainThread.start();
+    assertTrue(enteredSend.await(10, TimeUnit.SECONDS));
+
+    // Thread A calls onClose() (wins closed.compareAndSet, blocks on sendLock).
+    Thread onCloseThread =
+        new Thread(() -> fake.listener.onClose(Status.CANCELLED, new Metadata()));
+    onCloseThread.start();
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+    while (System.nanoTime() < deadline && onCloseThread.getState() != Thread.State.WAITING) {
+      Thread.sleep(5);
+    }
+
+    // Thread B calls cancel() while onClose() is blocked on sendLock; cancel() must also wait for
+    // drainBatchLocked() to exit before invoking delegate.cancel().
+    Thread cancelThread = new Thread(() -> call.cancel("abort", null));
+    cancelThread.start();
+    deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+    while (System.nanoTime() < deadline && cancelThread.getState() != Thread.State.WAITING) {
+      Thread.sleep(5);
+    }
+    assertFalse(
+        "delegate.cancel() must not run while drainBatchLocked() is in sendMessage()",
+        fake.cancelled);
+
+    releaseSend.countDown();
+    drainThread.join(TimeUnit.SECONDS.toMillis(10));
+    onCloseThread.join(TimeUnit.SECONDS.toMillis(10));
+    cancelThread.join(TimeUnit.SECONDS.toMillis(10));
+
+    assertFalse(cancelledWhileSending.get());
+    assertTrue(fake.cancelled);
+    assertEquals(0, pool.getActiveStreamCount());
+    assertEquals(0L, pool.getTotalBorrowed());
+  }
+
+  @Test
+  public void testThrowingNotifierStillWakesRemainingWaitersAndLongMaxPoolDoesNotOverflow() {
+    OutboundMemoryPool pool = new OutboundMemoryPool(4L * MIB, MIB);
+    StreamHandle holder = pool.newStreamHandle(() -> {});
+    AtomicInteger wokenAfterThrow = new AtomicInteger();
+    StreamHandle badWaiter =
+        pool.newStreamHandle(
+            () -> {
+              throw new IllegalStateException("listener failure");
+            });
+    StreamHandle goodWaiter = pool.newStreamHandle(wokenAfterThrow::incrementAndGet);
+    holder.register();
+    badWaiter.register();
+    goodWaiter.register();
+
+    // commonPool = 1 MiB across 3 streams (softReserve = 0, slop = 1 MiB).
+    assertEquals(1L * MIB, drainAcquireAll(holder));
+    assertEquals(0L, badWaiter.tryAcquireChunk());
+    assertEquals(0L, goodWaiter.tryAcquireChunk());
+
+    assertThrows(IllegalStateException.class, () -> holder.releaseBytes(1L * MIB));
+    assertEquals(
+        "Subsequent waiter must still be woken even when an earlier notifier throws",
+        1,
+        wokenAfterThrow.get());
+
+    // Extreme totalBytes near Long.MAX_VALUE must not overflow availableForBorrowedBytesLocked().
+    OutboundMemoryPool hugePool = new OutboundMemoryPool(Long.MAX_VALUE);
+    StreamHandle hugeStream = hugePool.newStreamHandle(() -> {});
+    hugeStream.register();
+    assertTrue(hugeStream.tryAcquireChunk() > 0L);
+    hugeStream.unregister();
+  }
+
   private static Channel createFakeChannel(List<FakeClientCall> createdCalls) {
     return new Channel() {
       @Override
@@ -632,6 +971,8 @@ public class OutboundMemoryPoolTest {
     volatile boolean ready;
     volatile boolean notReadyAfterNextSend;
     volatile boolean halfClosed;
+    volatile boolean cancelled;
+    volatile @Nullable Consumer<Elements> onSendHook;
     Listener<Elements> listener;
 
     FakeClientCall(CallOptions callOptions) {
@@ -647,7 +988,9 @@ public class OutboundMemoryPoolTest {
     public void request(int numMessages) {}
 
     @Override
-    public void cancel(@Nullable String message, @Nullable Throwable cause) {}
+    public void cancel(@Nullable String message, @Nullable Throwable cause) {
+      this.cancelled = true;
+    }
 
     @Override
     public void halfClose() {
@@ -656,6 +999,16 @@ public class OutboundMemoryPoolTest {
 
     @Override
     public void sendMessage(Elements message) {
+      if (cancelled) {
+        throw new IllegalStateException("call was cancelled");
+      }
+      if (halfClosed) {
+        throw new IllegalStateException("call was half-closed");
+      }
+      @Nullable Consumer<Elements> hook = onSendHook;
+      if (hook != null) {
+        hook.accept(message);
+      }
       sentMessages.add(message);
       if (notReadyAfterNextSend) {
         ready = false;
@@ -664,7 +1017,7 @@ public class OutboundMemoryPoolTest {
 
     @Override
     public boolean isReady() {
-      return ready;
+      return ready && !halfClosed;
     }
   }
 }

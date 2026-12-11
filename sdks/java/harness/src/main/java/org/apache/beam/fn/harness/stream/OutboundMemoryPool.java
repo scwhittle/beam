@@ -96,6 +96,22 @@ final class OutboundMemoryPool {
   private static final long MAX_DRAIN_BATCH_BYTES = 8L * 1024 * 1024;
 
   /**
+   * Maximum messages drained per {@code sendLock} acquisition during sender-thread writes so the
+   * overflow queue shrinks smoothly without frequent global pool lock acquisitions on small
+   * messages or long sender stalls.
+   */
+  private static final int SENDER_DRAIN_BATCH_MESSAGES = 128;
+
+  /** Maximum bytes drained per {@code sendLock} acquisition during sender-thread writes. */
+  private static final long SENDER_DRAIN_BATCH_BYTES = 1024L * 1024;
+
+  /**
+   * High-water mark above which an emptied {@link ArrayDeque} is replaced so multi-MB spikes are
+   * reclaimed without reallocating on normal bursts.
+   */
+  private static final int SHRINK_OVERFLOW_QUEUE_HIGH_WATER_MARK = 16 * 1024;
+
+  /**
    * Maximum additional large messages (above 75% of {@code perStreamReservedBytes}, where 1 MiB
    * holds only a single message) allowed to pipeline into gRPC while {@code delegate.isReady()} is
    * {@code false}. Prevents stop-and-wait stalls on 1 MiB chunks while keeping in-flight gRPC bytes
@@ -106,8 +122,11 @@ final class OutboundMemoryPool {
   /** Upper bound on pipelined large-message bytes beyond {@code perStreamReservedBytes}. */
   private static final long MAX_PIPELINED_LARGE_BYTES = 8L * 1024 * 1024;
 
-  /** Length-prefixed gRPC frame header overhead per message (1 byte flag + 4 byte length). */
-  private static final long GRPC_FRAME_HEADER_BYTES = 5L;
+  /**
+   * Per-message framing and JVM object overhead (5-byte gRPC frame header plus queued entry/proto
+   * overhead) so tiny messages cannot amplify heap usage far beyond the configured byte budget.
+   */
+  private static final long PER_MESSAGE_OVERHEAD_BYTES = 64L;
 
   private static final int WAITER_KEEP = 0;
   private static final int WAITER_STALE = 1;
@@ -358,7 +377,10 @@ final class OutboundMemoryPool {
     long ownAvail = Math.max(0L, softReservePerStream - streamBorrowedBytes);
     long slopAvail = Math.max(0L, slopCapacity - slopUsed);
     long poolRemaining = Math.max(0L, commonPoolCapacity - totalBorrowed);
-    return Math.min(ownAvail + slopAvail, poolRemaining);
+    if (ownAvail >= poolRemaining) {
+      return poolRemaining;
+    }
+    return Math.min(slopAvail, poolRemaining - ownAvail) + ownAvail;
   }
 
   private synchronized void recordPoolDeltaLocked(long oldStreamBorrowed, long newStreamBorrowed) {
@@ -369,7 +391,9 @@ final class OutboundMemoryPool {
   }
 
   private synchronized @Nullable List<Runnable> drainWakeableWaitersLocked() {
-    if (waitingStreams.isEmpty()) {
+    if (waitingStreams.isEmpty()
+        || commonPoolCapacity <= 0
+        || totalBorrowed >= commonPoolCapacity) {
       return null;
     }
     List<Runnable> toWake = null;
@@ -430,16 +454,34 @@ final class OutboundMemoryPool {
     if (notifiers == null) {
       return;
     }
+    @Nullable Throwable firstFailure = null;
     for (int i = 0, size = notifiers.size(); i < size; i++) {
-      notifiers.get(i).run();
+      try {
+        notifiers.get(i).run();
+      } catch (Throwable t) {
+        if (firstFailure == null) {
+          firstFailure = t;
+        } else {
+          firstFailure.addSuppressed(t);
+        }
+      }
+    }
+    if (firstFailure != null) {
+      if (firstFailure instanceof Error) {
+        throw (Error) firstFailure;
+      }
+      if (firstFailure instanceof RuntimeException) {
+        throw (RuntimeException) firstFailure;
+      }
+      throw new RuntimeException(firstFailure);
     }
   }
 
   private static long estimateMessageSizeBytes(@Nullable Object message) {
     if (message instanceof MessageLite) {
-      return ((MessageLite) message).getSerializedSize() + GRPC_FRAME_HEADER_BYTES;
+      return ((MessageLite) message).getSerializedSize() + PER_MESSAGE_OVERHEAD_BYTES;
     }
-    return GRPC_FRAME_HEADER_BYTES;
+    return PER_MESSAGE_OVERHEAD_BYTES;
   }
 
   private static final class SharedOutboundBufferInterceptor implements ClientInterceptor {
@@ -497,6 +539,7 @@ final class OutboundMemoryPool {
     void markClosed() {
       synchronized (lock) {
         closed = true;
+        listener = null;
       }
     }
   }
@@ -524,6 +567,7 @@ final class OutboundMemoryPool {
     private final long perStreamReservedBytes;
     private final long oversizedExcessThreshold;
     private final long largeMsgPipelineThreshold;
+    private final long maxPipelinedLargeBytes;
     private final ReadyGate<RespT> readyGate;
     private final AtomicBoolean closed = new AtomicBoolean();
     private final StreamHandle handle;
@@ -541,9 +585,10 @@ final class OutboundMemoryPool {
 
     /**
      * Pool-borrowed bytes currently in flight inside gRPC beyond {@code perStreamReservedBytes}
-     * (either oversized messages >= {@code perStreamReservedBytes + MIN_CHUNK_BYTES} or up to
-     * {@link #MAX_PIPELINED_LARGE_MESSAGES} pipelined large messages). Released once {@code
-     * delegate().isReady()} turns {@code true}.
+     * (either oversized messages >= {@code perStreamReservedBytes + oversizedExcessThreshold} or up
+     * to {@link #MAX_PIPELINED_LARGE_MESSAGES} pipelined large messages). Released once {@code
+     * delegate().isReady()} turns {@code true} (or on {@code Listener.onReady()} after {@code
+     * halfClose()}).
      */
     @GuardedBy("sendLock")
     private long inFlightPoolBytes;
@@ -557,6 +602,9 @@ final class OutboundMemoryPool {
     @GuardedBy("sendLock")
     private boolean halfClosed;
 
+    @GuardedBy("sendLock")
+    private @Nullable List<Runnable> pendingNotifiers;
+
     private volatile boolean startedReady;
 
     /**
@@ -567,7 +615,16 @@ final class OutboundMemoryPool {
      */
     private volatile boolean overflowActive;
 
+    private volatile boolean halfCloseRequested;
+
     private final AtomicBoolean drainRequested = new AtomicBoolean();
+
+    /**
+     * Tracks a post-{@code halfClose()} {@link ClientCall.Listener#onReady()} signal so {@link
+     * #inFlightPoolBytes} can be released even though gRPC's {@code ClientCallImpl.isReady()}
+     * permanently returns {@code false} once {@code halfClose()} has been called.
+     */
+    private final AtomicBoolean postHalfCloseReady = new AtomicBoolean();
 
     // Sender-thread-local hint from isReady() to sendMessage().
     private boolean delegateWasReady;
@@ -577,6 +634,8 @@ final class OutboundMemoryPool {
       this.perStreamReservedBytes = pool.perStreamReservedBytes;
       this.oversizedExcessThreshold = Math.min(MIN_CHUNK_BYTES, perStreamReservedBytes);
       this.largeMsgPipelineThreshold = (perStreamReservedBytes * 3L) / 4L;
+      this.maxPipelinedLargeBytes =
+          Math.min(MAX_PIPELINED_LARGE_BYTES, Math.max(perStreamReservedBytes, pool.totalBytes));
       ReadyGate<RespT> gate = new ReadyGate<>();
       this.readyGate = gate;
       this.handle = pool.newStreamHandle(gate::notifyReady);
@@ -592,8 +651,13 @@ final class OutboundMemoryPool {
                 responseListener) {
               @Override
               public void onReady() {
-                startedReady = true;
+                if (!startedReady) {
+                  startedReady = true;
+                }
                 if (overflowActive) {
+                  if (halfCloseRequested) {
+                    postHalfCloseReady.set(true);
+                  }
                   drainRequested.set(true);
                   tryDrainOverflow();
                 }
@@ -603,9 +667,6 @@ final class OutboundMemoryPool {
               @Override
               public void onClose(Status status, Metadata trailers) {
                 closeAndUnregister();
-                // Always mark closed before forwarding onClose() even if cancel() already won
-                // closed.compareAndSet(), guaranteeing no listener.onReady() runs concurrently.
-                readyGate.markClosed();
                 super.onClose(status, trailers);
               }
             },
@@ -618,11 +679,14 @@ final class OutboundMemoryPool {
 
     @Override
     public boolean isReady() {
-      if (closed.get()) {
+      if (closed.get() || halfCloseRequested) {
+        delegateWasReady = false;
         return false;
       }
       if (!overflowActive && delegate().isReady()) {
-        startedReady = true;
+        if (!startedReady) {
+          startedReady = true;
+        }
         delegateWasReady = true;
         return true;
       }
@@ -630,29 +694,41 @@ final class OutboundMemoryPool {
         return false;
       }
       delegateWasReady = false;
-      @Nullable List<Runnable> toWake = null;
+      @Nullable List<Runnable> toWake;
       boolean ready = false;
       sendLock.lock();
       try {
-        if (!closed.get()) {
+        if (!closed.get() && !halfClosePending && !halfClosed) {
           // Dekker barrier: publish overflowActive before checking delegate().isReady() so a
           // concurrent onReady() cannot miss newly leased chunk credit.
-          overflowActive = true;
+          if (!overflowActive) {
+            overflowActive = true;
+          }
           if (delegate().isReady()) {
-            startedReady = true;
-            toWake = drainBatchLocked(MAX_DRAIN_BATCH_MESSAGES, MAX_DRAIN_BATCH_BYTES);
-            if (overflowQueue.isEmpty() && delegate().isReady()) {
-              delegateWasReady = true;
-              ready = true;
-            } else {
-              ready = ensureLocalCreditLocked();
+            if (!startedReady) {
+              startedReady = true;
+            }
+            drainBatchLocked(MAX_DRAIN_BATCH_MESSAGES, MAX_DRAIN_BATCH_BYTES);
+            if (!closed.get()) {
+              if (overflowQueue.isEmpty() && delegate().isReady()) {
+                delegateWasReady = true;
+                ready = true;
+              } else {
+                ready = ensureLocalCreditLocked();
+              }
             }
           } else {
             ready = ensureLocalCreditLocked();
           }
-          updateOverflowActiveLocked();
+          if (!closed.get()) {
+            updateOverflowActiveLocked();
+            if (!overflowQueue.isEmpty() && delegate().isReady()) {
+              drainRequested.set(true);
+            }
+          }
         }
       } finally {
+        toWake = takePendingNotifiersLocked();
         sendLock.unlock();
         runNotifiers(toWake);
       }
@@ -662,6 +738,10 @@ final class OutboundMemoryPool {
 
     @Override
     public void sendMessage(ReqT message) {
+      checkNotNull(message, "message");
+      if (halfCloseRequested) {
+        throw new IllegalStateException("call was half-closed");
+      }
       if (!overflowActive && delegateWasReady) {
         delegateWasReady = false;
         delegate().sendMessage(message);
@@ -672,37 +752,57 @@ final class OutboundMemoryPool {
         return;
       }
       long size = estimateMessageSizeBytes(message);
-      @Nullable List<Runnable> toWake = null;
+      @Nullable List<Runnable> toWake;
+      boolean alreadyHalfClosed = false;
       sendLock.lock();
       try {
-        if (!closed.get()) {
+        if (halfClosePending || halfClosed) {
+          alreadyHalfClosed = true;
+        } else if (!closed.get()) {
           if (!overflowQueue.isEmpty() && delegate().isReady()) {
-            // Drain a small bounded batch on the sender thread so the queue shrinks smoothly
-            // without stalling the caller for a full drain cycle.
-            toWake = drainBatchLocked(16, MAX_DRAIN_BATCH_BYTES);
+            // Drain a bounded batch on the sender thread so the queue shrinks smoothly without
+            // excessive global pool lock acquisitions on small messages or full-drain stalls.
+            drainBatchLocked(SENDER_DRAIN_BATCH_MESSAGES, SENDER_DRAIN_BATCH_BYTES);
           }
-          // Dekker barrier: publish overflowActive before checking delegate().isReady() so a
-          // concurrent onReady() cannot miss newly queued messages or in-flight pool bytes.
-          overflowActive = true;
-          if (overflowQueue.isEmpty() && delegate().isReady()) {
-            toWake = mergeWaiters(toWake, sendDirectAndAccountExcessLocked(message, size));
-          } else if (canPipelineLargeMessageLocked(size)) {
-            toWake = mergeWaiters(toWake, sendPipelinedLargeLocked(message, size));
-          } else {
-            enqueueOverflowLocked(message, size);
+          if (!closed.get()) {
+            // Dekker barrier: publish overflowActive before checking delegate().isReady() so a
+            // concurrent onReady() cannot miss newly queued messages or in-flight pool bytes.
+            if (!overflowActive) {
+              overflowActive = true;
+            }
+            if (overflowQueue.isEmpty() && delegate().isReady()) {
+              if (!startedReady) {
+                startedReady = true;
+              }
+              sendDirectAndAccountExcessLocked(message, size);
+            } else if (canPipelineLargeMessageLocked(size)) {
+              sendPipelinedLargeLocked(message, size);
+            } else {
+              enqueueOverflowLocked(message, size);
+            }
+            if (!closed.get()) {
+              updateOverflowActiveLocked();
+              if (!overflowQueue.isEmpty() && delegate().isReady()) {
+                drainRequested.set(true);
+              }
+            }
           }
-          updateOverflowActiveLocked();
         }
       } finally {
+        toWake = takePendingNotifiersLocked();
         sendLock.unlock();
         runNotifiers(toWake);
       }
       maybeDrainOverflow();
+      if (alreadyHalfClosed) {
+        throw new IllegalStateException("call was half-closed");
+      }
     }
 
     @Override
     public void halfClose() {
-      @Nullable List<Runnable> toWake = null;
+      halfCloseRequested = true;
+      @Nullable List<Runnable> toWake;
       boolean delegateHalfCloseNow = false;
       sendLock.lock();
       try {
@@ -712,13 +812,14 @@ final class OutboundMemoryPool {
             delegateHalfCloseNow = true;
           } else {
             halfClosePending = true;
-            toWake = drainBatchLocked(MAX_DRAIN_BATCH_MESSAGES, MAX_DRAIN_BATCH_BYTES);
-            if (!overflowQueue.isEmpty() && delegate().isReady()) {
+            drainBatchLocked(MAX_DRAIN_BATCH_MESSAGES, MAX_DRAIN_BATCH_BYTES);
+            if (!closed.get() && !overflowQueue.isEmpty() && delegate().isReady()) {
               drainRequested.set(true);
             }
           }
         }
       } finally {
+        toWake = takePendingNotifiersLocked();
         sendLock.unlock();
         runNotifiers(toWake);
       }
@@ -735,20 +836,28 @@ final class OutboundMemoryPool {
     }
 
     private void recordInFlightOversized(long excess) {
-      @Nullable List<Runnable> toWake = null;
+      @Nullable List<Runnable> toWake;
       sendLock.lock();
       try {
         if (!closed.get()) {
-          overflowActive = true;
-          if (delegate().isReady()) {
-            toWake = drainBatchLocked(MAX_DRAIN_BATCH_MESSAGES, MAX_DRAIN_BATCH_BYTES);
+          if (!overflowActive) {
+            overflowActive = true;
+          }
+          if (!halfClosed && delegate().isReady()) {
+            drainBatchLocked(MAX_DRAIN_BATCH_MESSAGES, MAX_DRAIN_BATCH_BYTES);
           } else {
             consumeCreditForLocked(excess);
             inFlightPoolBytes += excess;
           }
-          updateOverflowActiveLocked();
+          if (!closed.get()) {
+            updateOverflowActiveLocked();
+            if (!halfClosed && !overflowQueue.isEmpty() && delegate().isReady()) {
+              drainRequested.set(true);
+            }
+          }
         }
       } finally {
+        toWake = takePendingNotifiersLocked();
         sendLock.unlock();
         runNotifiers(toWake);
       }
@@ -762,32 +871,36 @@ final class OutboundMemoryPool {
     }
 
     @GuardedBy("sendLock")
-    private @Nullable List<Runnable> sendDirectAndAccountExcessLocked(ReqT message, long size) {
-      @Nullable List<Runnable> toWake = releaseInFlightPoolBytesLocked();
+    private void sendDirectAndAccountExcessLocked(ReqT message, long size) {
+      releaseInFlightPoolBytesLocked();
       delegate().sendMessage(message);
+      if (closed.get()) {
+        return;
+      }
       long excess = size - perStreamReservedBytes;
       if (excess >= oversizedExcessThreshold && !delegate().isReady()) {
         consumeCreditForLocked(excess);
         inFlightPoolBytes += excess;
       }
-      return toWake;
     }
 
     @GuardedBy("sendLock")
-    private @Nullable List<Runnable> sendPipelinedLargeLocked(ReqT message, long size) {
+    private void sendPipelinedLargeLocked(ReqT message, long size) {
       delegate().sendMessage(message);
+      if (closed.get()) {
+        return;
+      }
       consumeCreditForLocked(size);
       inFlightPoolBytes += size;
       inFlightPipelinedMessages++;
       if (delegate().isReady()) {
-        return releaseInFlightPoolBytesLocked();
+        releaseInFlightPoolBytesLocked();
       }
-      return null;
     }
 
     @GuardedBy("sendLock")
     private void enqueueOverflowLocked(ReqT message, long size) {
-      overflowQueue.addLast(checkNotNull(message, "message"));
+      overflowQueue.addLast(message);
       int qSize = overflowQueue.size();
       if (qSize > overflowHighWaterMark) {
         overflowHighWaterMark = qSize;
@@ -800,7 +913,7 @@ final class OutboundMemoryPool {
       return overflowQueue.isEmpty()
           && size > largeMsgPipelineThreshold
           && inFlightPipelinedMessages < MAX_PIPELINED_LARGE_MESSAGES
-          && inFlightPoolBytes + size <= MAX_PIPELINED_LARGE_BYTES;
+          && inFlightPoolBytes + size <= maxPipelinedLargeBytes;
     }
 
     @GuardedBy("sendLock")
@@ -815,37 +928,56 @@ final class OutboundMemoryPool {
     }
 
     @GuardedBy("sendLock")
-    private @Nullable List<Runnable> releaseInFlightPoolBytesLocked() {
+    private void releaseInFlightPoolBytesLocked() {
       long toRelease = inFlightPoolBytes;
       inFlightPoolBytes = 0L;
       inFlightPipelinedMessages = 0;
-      return toRelease > 0 ? handle.releaseBytesCollectWaiters(toRelease) : null;
+      if (toRelease > 0) {
+        addPendingNotifiersLocked(handle.releaseBytesCollectWaiters(toRelease));
+      }
     }
 
     @GuardedBy("sendLock")
     private void updateOverflowActiveLocked() {
-      overflowActive =
+      boolean active =
           !overflowQueue.isEmpty() || localCreditRemaining > 0 || inFlightPoolBytes > 0;
+      if (overflowActive != active) {
+        overflowActive = active;
+      }
     }
 
     @GuardedBy("sendLock")
     private void shrinkOverflowQueueIfEmptyLocked() {
-      if (overflowQueue.isEmpty() && overflowHighWaterMark > MAX_DRAIN_BATCH_MESSAGES) {
+      if (overflowQueue.isEmpty()
+          && overflowHighWaterMark > SHRINK_OVERFLOW_QUEUE_HIGH_WATER_MARK) {
         // ArrayDeque never shrinks its backing array; release large spikes once drained.
         overflowQueue = new ArrayDeque<>();
         overflowHighWaterMark = 0;
       }
     }
 
-    private static @Nullable List<Runnable> mergeWaiters(
-        @Nullable List<Runnable> first, @Nullable List<Runnable> second) {
-      if (first == null) {
-        return second;
+    @GuardedBy("sendLock")
+    private void addPendingNotifiersLocked(@Nullable List<Runnable> notifiers) {
+      if (notifiers == null) {
+        return;
       }
-      if (second != null) {
-        first.addAll(second);
+      if (pendingNotifiers == null) {
+        pendingNotifiers = notifiers;
+      } else {
+        pendingNotifiers.addAll(notifiers);
       }
-      return first;
+    }
+
+    @GuardedBy("sendLock")
+    private @Nullable List<Runnable> takePendingNotifiersLocked() {
+      // Only drain notifiers when the outermost sendLock frame is about to unlock so re-entrant
+      // directExecutor callbacks never invoke readyGate while sendLock is still held.
+      if (sendLock.getHoldCount() > 1) {
+        return null;
+      }
+      List<Runnable> notifiers = pendingNotifiers;
+      pendingNotifiers = null;
+      return notifiers;
     }
 
     @GuardedBy("sendLock")
@@ -863,26 +995,32 @@ final class OutboundMemoryPool {
 
     private void tryDrainOverflow() {
       while (true) {
-        if (!sendLock.tryLock()) {
+        if (sendLock.isHeldByCurrentThread() || !sendLock.tryLock()) {
           return;
         }
-        @Nullable List<Runnable> toWake = null;
+        @Nullable List<Runnable> toWake;
         boolean moreReadyToDrain;
         boolean handOffToWaiter = false;
         try {
           drainRequested.set(false);
-          toWake = drainBatchLocked(MAX_DRAIN_BATCH_MESSAGES, MAX_DRAIN_BATCH_BYTES);
+          drainBatchLocked(MAX_DRAIN_BATCH_MESSAGES, MAX_DRAIN_BATCH_BYTES);
           moreReadyToDrain =
               !closed.get()
-                  && (drainRequested.get() || (!overflowQueue.isEmpty() && delegate().isReady()));
-          if (moreReadyToDrain && sendLock.hasQueuedThreads()) {
-            // A thread is parked in sendLock.lock() and cannot proceed until unlock() below;
-            // setting drainRequested before unlock() guarantees it continues draining after its
-            // own critical section instead of starving behind repeated background batches.
+                  && (drainRequested.get()
+                      || (halfClosed
+                          ? (inFlightPoolBytes > 0 && postHalfCloseReady.get())
+                          : (overflowActive && delegate().isReady())));
+          if (moreReadyToDrain) {
+            // Preserve drainRequested across unlock so that even if another thread acquires
+            // sendLock before our next tryLock(), its maybeDrainOverflow() continues draining
+            // instead of stranding messages while delegate().isReady() is already true.
             drainRequested.set(true);
-            handOffToWaiter = true;
+            if (sendLock.hasQueuedThreads()) {
+              handOffToWaiter = true;
+            }
           }
         } finally {
+          toWake = takePendingNotifiersLocked();
           sendLock.unlock();
           runNotifiers(toWake);
         }
@@ -893,104 +1031,156 @@ final class OutboundMemoryPool {
     }
 
     @GuardedBy("sendLock")
-    private @Nullable List<Runnable> drainBatchLocked(int maxMessages, long maxBytes) {
+    private void drainBatchLocked(int maxMessages, long maxBytes) {
       if (closed.get()) {
-        return null;
+        return;
       }
       long bytesToRelease = 0L;
-      if (inFlightPoolBytes > 0 && delegate().isReady()) {
-        bytesToRelease += inFlightPoolBytes;
-        inFlightPoolBytes = 0L;
-        inFlightPipelinedMessages = 0;
-      }
-      int drainedMessages = 0;
-      long drainedBytes = 0L;
-      while (!overflowQueue.isEmpty()
-          && !closed.get()
-          && drainedMessages < maxMessages
-          && drainedBytes < maxBytes) {
-        if (!delegate().isReady()) {
-          @Nullable ReqT next = overflowQueue.peekFirst();
-          if (next == null) {
-            break;
-          }
-          long nextSize = estimateMessageSizeBytes(next);
-          if (nextSize <= largeMsgPipelineThreshold
-              || inFlightPipelinedMessages >= MAX_PIPELINED_LARGE_MESSAGES
-              || inFlightPoolBytes + nextSize > MAX_PIPELINED_LARGE_BYTES) {
-            break;
-          }
-          overflowQueue.pollFirst();
-          delegate().sendMessage(next);
-          inFlightPoolBytes += nextSize;
-          inFlightPipelinedMessages++;
-          drainedMessages++;
-          drainedBytes += nextSize;
-          continue;
+      try {
+        if (halfClosePending && localCreditRemaining > 0) {
+          bytesToRelease += localCreditRemaining;
+          localCreditRemaining = 0L;
         }
-        if (inFlightPoolBytes > 0) {
+        if (inFlightPoolBytes > 0
+            && ((!halfClosed && delegate().isReady())
+                || (halfClosed && postHalfCloseReady.getAndSet(false)))) {
           bytesToRelease += inFlightPoolBytes;
           inFlightPoolBytes = 0L;
           inFlightPipelinedMessages = 0;
         }
-        @Nullable ReqT msg = overflowQueue.pollFirst();
-        if (msg == null) {
-          break;
-        }
-        long msgSize = estimateMessageSizeBytes(msg);
-        delegate().sendMessage(msg);
-        drainedMessages++;
-        drainedBytes += msgSize;
-        long excess = msgSize - perStreamReservedBytes;
-        if (excess >= oversizedExcessThreshold && !delegate().isReady()) {
-          inFlightPoolBytes += excess;
-          bytesToRelease += perStreamReservedBytes;
-        } else {
-          bytesToRelease += msgSize;
-        }
-      }
-      if (overflowQueue.isEmpty()) {
-        shrinkOverflowQueueIfEmptyLocked();
-        if (halfClosePending && !halfClosed && !closed.get()) {
-          halfClosed = true;
-          delegate().halfClose();
-        }
-        if (delegate().isReady()) {
+        int drainedMessages = 0;
+        long drainedBytes = 0L;
+        while (!overflowQueue.isEmpty()
+            && !closed.get()
+            && drainedMessages < maxMessages
+            && drainedBytes < maxBytes) {
+          if (!delegate().isReady()) {
+            @Nullable ReqT next = overflowQueue.peekFirst();
+            if (next == null) {
+              break;
+            }
+            long nextSize = estimateMessageSizeBytes(next);
+            if (nextSize <= largeMsgPipelineThreshold
+                || inFlightPipelinedMessages >= MAX_PIPELINED_LARGE_MESSAGES
+                || inFlightPoolBytes + nextSize > maxPipelinedLargeBytes) {
+              break;
+            }
+            overflowQueue.pollFirst();
+            boolean sent = false;
+            try {
+              delegate().sendMessage(next);
+              sent = true;
+            } finally {
+              if (!sent && !closed.get()) {
+                bytesToRelease += nextSize;
+              }
+            }
+            if (closed.get()) {
+              return;
+            }
+            inFlightPoolBytes += nextSize;
+            inFlightPipelinedMessages++;
+            drainedMessages++;
+            drainedBytes += nextSize;
+            continue;
+          }
           if (inFlightPoolBytes > 0) {
             bytesToRelease += inFlightPoolBytes;
             inFlightPoolBytes = 0L;
             inFlightPipelinedMessages = 0;
           }
-          if (localCreditRemaining > 0) {
-            bytesToRelease += localCreditRemaining;
-            localCreditRemaining = 0L;
+          @Nullable ReqT msg = overflowQueue.pollFirst();
+          if (msg == null) {
+            break;
+          }
+          long msgSize = estimateMessageSizeBytes(msg);
+          boolean sent = false;
+          try {
+            delegate().sendMessage(msg);
+            sent = true;
+          } finally {
+            if (!sent && !closed.get()) {
+              bytesToRelease += msgSize;
+            }
+          }
+          if (closed.get()) {
+            return;
+          }
+          drainedMessages++;
+          drainedBytes += msgSize;
+          long excess = msgSize - perStreamReservedBytes;
+          if (excess >= oversizedExcessThreshold && !delegate().isReady()) {
+            inFlightPoolBytes += excess;
+            bytesToRelease += perStreamReservedBytes;
+          } else {
+            bytesToRelease += msgSize;
+          }
+        }
+        if (!closed.get() && overflowQueue.isEmpty()) {
+          shrinkOverflowQueueIfEmptyLocked();
+          // Release ready in-flight/local bytes BEFORE calling delegate().halfClose(), because
+          // gRPC's ClientCallImpl.isReady() permanently returns false once halfClose() is called.
+          if (!halfClosed && delegate().isReady()) {
+            if (inFlightPoolBytes > 0) {
+              bytesToRelease += inFlightPoolBytes;
+              inFlightPoolBytes = 0L;
+              inFlightPipelinedMessages = 0;
+            }
+            if (localCreditRemaining > 0) {
+              bytesToRelease += localCreditRemaining;
+              localCreditRemaining = 0L;
+            }
+          }
+          if (halfClosePending && !halfClosed && !closed.get()) {
+            if (localCreditRemaining > 0) {
+              bytesToRelease += localCreditRemaining;
+              localCreditRemaining = 0L;
+            }
+            if (inFlightPoolBytes > 0) {
+              postHalfCloseReady.set(false);
+              if (delegate().isReady()) {
+                bytesToRelease += inFlightPoolBytes;
+                inFlightPoolBytes = 0L;
+                inFlightPipelinedMessages = 0;
+              }
+            }
+            halfClosed = true;
+            delegate().halfClose();
+          }
+        }
+      } finally {
+        if (!closed.get()) {
+          updateOverflowActiveLocked();
+          if (bytesToRelease > 0) {
+            addPendingNotifiersLocked(handle.releaseBytesCollectWaiters(bytesToRelease));
           }
         }
       }
-      updateOverflowActiveLocked();
-      return bytesToRelease > 0 ? handle.releaseBytesCollectWaiters(bytesToRelease) : null;
     }
 
     private void closeAndUnregister() {
-      if (!closed.compareAndSet(false, true)) {
-        return;
-      }
+      boolean firstClose = closed.compareAndSet(false, true);
       @Nullable List<Runnable> toWake;
       sendLock.lock();
       try {
-        overflowQueue = new ArrayDeque<>();
-        overflowHighWaterMark = 0;
-        localCreditRemaining = 0L;
-        inFlightPoolBytes = 0L;
-        inFlightPipelinedMessages = 0;
-        halfClosePending = false;
-        overflowActive = false;
-        toWake = handle.unregisterCollectWaiters();
+        if (firstClose) {
+          overflowQueue = new ArrayDeque<>();
+          overflowHighWaterMark = 0;
+          localCreditRemaining = 0L;
+          inFlightPoolBytes = 0L;
+          inFlightPipelinedMessages = 0;
+          halfClosePending = false;
+          overflowActive = false;
+          addPendingNotifiersLocked(handle.unregisterCollectWaiters());
+        }
       } finally {
+        toWake = takePendingNotifiersLocked();
         sendLock.unlock();
+        // Always mark closed before running notifiers or returning to onClose()/cancel(),
+        // even if another thread already won closed.compareAndSet().
+        readyGate.markClosed();
+        runNotifiers(toWake);
       }
-      readyGate.markClosed();
-      runNotifiers(toWake);
     }
   }
 }
