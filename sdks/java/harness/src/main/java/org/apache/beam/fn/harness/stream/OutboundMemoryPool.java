@@ -237,7 +237,7 @@ final class OutboundMemoryPool {
           waiting = false;
           return WAITER_STALE;
         }
-        if (availableLocked() > 0) {
+        if (availableForBorrowedBytesLocked(borrowedBytes) > 0) {
           waiting = false;
           return WAITER_WAKE;
         }
@@ -292,7 +292,7 @@ final class OutboundMemoryPool {
         if (closed || !registered) {
           return 0L;
         }
-        long desired = Math.min(chunkSizeBytes, availableLocked());
+        long desired = Math.min(chunkSizeBytes, availableForBorrowedBytesLocked(borrowedBytes));
         if (desired > 0) {
           adjustBorrowedLocked(desired);
           if (waiting) {
@@ -344,28 +344,31 @@ final class OutboundMemoryPool {
     }
 
     @GuardedBy("OutboundMemoryPool.this")
-    private long availableLocked() {
-      if (commonPoolCapacity <= 0) {
-        return 0L;
-      }
-      long ownAvail = Math.max(0L, softReservePerStream - borrowedBytes);
-      long slopAvail = Math.max(0L, slopCapacity - slopUsed);
-      long poolRemaining = Math.max(0L, commonPoolCapacity - totalBorrowed);
-      return Math.min(ownAvail + slopAvail, poolRemaining);
-    }
-
-    @GuardedBy("OutboundMemoryPool.this")
     private void adjustBorrowedLocked(long deltaBytes) {
-      long oldSlop = Math.max(0L, borrowedBytes - softReservePerStream);
-      borrowedBytes += deltaBytes;
-      long newSlop = Math.max(0L, borrowedBytes - softReservePerStream);
-      totalBorrowed += deltaBytes;
-      slopUsed += (newSlop - oldSlop);
+      long oldBorrowed = borrowedBytes;
+      borrowedBytes = oldBorrowed + deltaBytes;
+      recordPoolDeltaLocked(oldBorrowed, borrowedBytes);
     }
   }
 
-  @GuardedBy("this")
-  private @Nullable List<Runnable> drainWakeableWaitersLocked() {
+  private synchronized long availableForBorrowedBytesLocked(long streamBorrowedBytes) {
+    if (commonPoolCapacity <= 0) {
+      return 0L;
+    }
+    long ownAvail = Math.max(0L, softReservePerStream - streamBorrowedBytes);
+    long slopAvail = Math.max(0L, slopCapacity - slopUsed);
+    long poolRemaining = Math.max(0L, commonPoolCapacity - totalBorrowed);
+    return Math.min(ownAvail + slopAvail, poolRemaining);
+  }
+
+  private synchronized void recordPoolDeltaLocked(long oldStreamBorrowed, long newStreamBorrowed) {
+    long oldSlop = Math.max(0L, oldStreamBorrowed - softReservePerStream);
+    long newSlop = Math.max(0L, newStreamBorrowed - softReservePerStream);
+    totalBorrowed += (newStreamBorrowed - oldStreamBorrowed);
+    slopUsed += (newSlop - oldSlop);
+  }
+
+  private synchronized @Nullable List<Runnable> drainWakeableWaitersLocked() {
     if (waitingStreams.isEmpty()) {
       return null;
     }
@@ -388,8 +391,7 @@ final class OutboundMemoryPool {
     return toWake;
   }
 
-  @GuardedBy("this")
-  private void recalculateLimitsLocked() {
+  private synchronized void recalculateLimitsLocked() {
     int n = activeStreams.size();
     if (n == 0) {
       commonPoolCapacity = totalBytes;
@@ -415,8 +417,7 @@ final class OutboundMemoryPool {
     chunkSizeBytes = computeChunkSizeBytesLocked(n);
   }
 
-  @GuardedBy("this")
-  private long computeChunkSizeBytesLocked(int n) {
+  private synchronized long computeChunkSizeBytesLocked(int n) {
     if (n <= 0 || commonPoolCapacity <= 0) {
       return 0L;
     }
@@ -521,6 +522,7 @@ final class OutboundMemoryPool {
   private static final class PooledClientCall<ReqT, RespT>
       extends ForwardingClientCall.SimpleForwardingClientCall<ReqT, RespT> {
     private final long perStreamReservedBytes;
+    private final long oversizedExcessThreshold;
     private final long largeMsgPipelineThreshold;
     private final ReadyGate<RespT> readyGate;
     private final AtomicBoolean closed = new AtomicBoolean();
@@ -573,6 +575,7 @@ final class OutboundMemoryPool {
     private PooledClientCall(ClientCall<ReqT, RespT> delegate, OutboundMemoryPool pool) {
       super(delegate);
       this.perStreamReservedBytes = pool.perStreamReservedBytes;
+      this.oversizedExcessThreshold = Math.min(MIN_CHUNK_BYTES, perStreamReservedBytes);
       this.largeMsgPipelineThreshold = (perStreamReservedBytes * 3L) / 4L;
       ReadyGate<RespT> gate = new ReadyGate<>();
       this.readyGate = gate;
@@ -600,6 +603,9 @@ final class OutboundMemoryPool {
               @Override
               public void onClose(Status status, Metadata trailers) {
                 closeAndUnregister();
+                // Always mark closed before forwarding onClose() even if cancel() already won
+                // closed.compareAndSet(), guaranteeing no listener.onReady() runs concurrently.
+                readyGate.markClosed();
                 super.onClose(status, trailers);
               }
             },
@@ -648,17 +654,19 @@ final class OutboundMemoryPool {
         }
       } finally {
         sendLock.unlock();
+        runNotifiers(toWake);
       }
-      finishAfterSendLock(toWake);
+      maybeDrainOverflow();
       return ready;
     }
 
     @Override
     public void sendMessage(ReqT message) {
       if (!overflowActive && delegateWasReady) {
+        delegateWasReady = false;
         delegate().sendMessage(message);
         long excess = estimateMessageSizeBytes(message) - perStreamReservedBytes;
-        if (excess >= MIN_CHUNK_BYTES) {
+        if (excess >= oversizedExcessThreshold) {
           recordInFlightOversized(excess);
         }
         return;
@@ -687,8 +695,9 @@ final class OutboundMemoryPool {
         }
       } finally {
         sendLock.unlock();
+        runNotifiers(toWake);
       }
-      finishAfterSendLock(toWake);
+      maybeDrainOverflow();
     }
 
     @Override
@@ -711,11 +720,12 @@ final class OutboundMemoryPool {
         }
       } finally {
         sendLock.unlock();
+        runNotifiers(toWake);
       }
       if (delegateHalfCloseNow) {
         delegate().halfClose();
       }
-      finishAfterSendLock(toWake);
+      maybeDrainOverflow();
     }
 
     @Override
@@ -740,12 +750,12 @@ final class OutboundMemoryPool {
         }
       } finally {
         sendLock.unlock();
+        runNotifiers(toWake);
       }
-      finishAfterSendLock(toWake);
+      maybeDrainOverflow();
     }
 
-    private void finishAfterSendLock(@Nullable List<Runnable> toWake) {
-      runNotifiers(toWake);
+    private void maybeDrainOverflow() {
       if (drainRequested.get() && !closed.get()) {
         tryDrainOverflow();
       }
@@ -756,7 +766,7 @@ final class OutboundMemoryPool {
       @Nullable List<Runnable> toWake = releaseInFlightPoolBytesLocked();
       delegate().sendMessage(message);
       long excess = size - perStreamReservedBytes;
-      if (excess >= MIN_CHUNK_BYTES && !delegate().isReady()) {
+      if (excess >= oversizedExcessThreshold && !delegate().isReady()) {
         consumeCreditForLocked(excess);
         inFlightPoolBytes += excess;
       }
@@ -856,7 +866,7 @@ final class OutboundMemoryPool {
         if (!sendLock.tryLock()) {
           return;
         }
-        @Nullable List<Runnable> toWake;
+        @Nullable List<Runnable> toWake = null;
         boolean moreReadyToDrain;
         boolean handOffToWaiter = false;
         try {
@@ -874,8 +884,8 @@ final class OutboundMemoryPool {
           }
         } finally {
           sendLock.unlock();
+          runNotifiers(toWake);
         }
-        runNotifiers(toWake);
         if (handOffToWaiter || closed.get() || (!moreReadyToDrain && !drainRequested.get())) {
           return;
         }
@@ -918,6 +928,11 @@ final class OutboundMemoryPool {
           drainedBytes += nextSize;
           continue;
         }
+        if (inFlightPoolBytes > 0) {
+          bytesToRelease += inFlightPoolBytes;
+          inFlightPoolBytes = 0L;
+          inFlightPipelinedMessages = 0;
+        }
         @Nullable ReqT msg = overflowQueue.pollFirst();
         if (msg == null) {
           break;
@@ -927,7 +942,7 @@ final class OutboundMemoryPool {
         drainedMessages++;
         drainedBytes += msgSize;
         long excess = msgSize - perStreamReservedBytes;
-        if (excess >= MIN_CHUNK_BYTES && !delegate().isReady()) {
+        if (excess >= oversizedExcessThreshold && !delegate().isReady()) {
           inFlightPoolBytes += excess;
           bytesToRelease += perStreamReservedBytes;
         } else {
